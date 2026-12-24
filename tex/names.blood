@@ -1,0 +1,279 @@
+/// The words of LaTeX that are not single symbols, and the alphabets.
+namespace tex
+
+/// The style of letters.
+@derive(Copy, Eq, Show)
+pub enum Face { Italic, Roman, Bold, BoldItalic, Script, Fraktur, Double, Sans, Mono }
+
+/// Functions written upright. The second part says where limits go, as in `Node.limits`.
+const FUNCTIONS: [(str, str, u8); 55] = [
+    ("Pr", "Pr", 1), ("arccos", "arccos", 0), ("arccot", "arccot", 0), ("arccsc", "arccsc", 0),
+    ("arcctg", "arcctg", 0), ("arcosh", "arcosh", 0), ("arcsec", "arcsec", 0), ("arcsin", "arcsin", 0),
+    ("arctan", "arctan", 0), ("arctg", "arctg", 0), ("arg", "arg", 0), ("argmax", "arg max", 1),
+    ("argmin", "arg min", 1), ("arsinh", "arsinh", 0), ("artanh", "artanh", 0), ("ch", "ch", 0), ("cos", "cos", 0),
+    ("cosec", "cosec", 0), ("cosh", "cosh", 0), ("cot", "cot", 0), ("cotg", "cotg", 0), ("coth", "coth", 0),
+    ("csc", "csc", 0), ("csch", "csch", 0), ("ctg", "ctg", 0), ("cth", "cth", 0), ("deg", "deg", 0),
+    ("det", "det", 1), ("dim", "dim", 0), ("exp", "exp", 0), ("gcd", "gcd", 1), ("hom", "hom", 0), ("inf", "inf", 1),
+    ("injlim", "inj lim", 1), ("ker", "ker", 0), ("lg", "lg", 0), ("lim", "lim", 1), ("liminf", "lim inf", 1),
+    ("limsup", "lim sup", 1), ("ln", "ln", 0), ("log", "log", 0), ("max", "max", 1), ("min", "min", 1),
+    ("plim", "plim", 1), ("projlim", "proj lim", 1), ("sec", "sec", 0), ("sech", "sech", 0),
+    ("sh", "sh", 0), ("sin", "sin", 0), ("sinh", "sinh", 0), ("sup", "sup", 1), ("tan", "tan", 0),
+    ("tanh", "tanh", 0), ("tg", "tg", 0), ("th", "th", 0),
+]
+
+/// Names students write as commands that LaTeX does not have. They are drawn, and the note says how to
+/// write them so that other tools read them too.
+const NEARLY: [str; 43] = [
+    "Aut", "Col", "Cov", "End", "GL", "Gal", "Hom", "Id", "Nul", "Null", "Ran", "Rank", "Row", "SL", "Span", "Tr",
+    "Var", "adj", "cod", "coker", "col", "conv", "cov", "diag", "dom", "erf", "glb", "id", "im", "lcm", "lub",
+    "nullity", "ord", "proj", "ran", "rank", "row", "sgn", "sign", "supp", "tr", "var", "vol",
+]
+
+/// Number sets that some tools know as commands. LaTeX does not.
+const SETS: [(str, u8); 10] = [
+    ("C", 'C'), ("Complex", 'C'), ("N", 'N'), ("Q", 'Q'), ("R", 'R'), ("Reals", 'R'), ("Z", 'Z'), ("cnums", 'C'), ("natnums", 'N'), ("reals", 'R'),
+]
+
+/// Commands that put brackets around what follows. The last part is whether LaTeX has them, with a
+/// package or without.
+const AROUND: [(str, u32, u32, bool); 12] = [
+    ("Bra", 0x27E8, '|', true), ("Braket", 0x27E8, 0x27E9, true), ("Ket", '|', 0x27E9, true), ("Set", '{', '}', true),
+    ("abs", '|', '|', false), ("bra", 0x27E8, '|', true), ("braket", 0x27E8, 0x27E9, true), ("ceil", 0x2308, 0x2309, false),
+    ("floor", 0x230A, 0x230B, false), ("ket", '|', 0x27E9, true), ("norm", 0x2016, 0x2016, false), ("set", '{', '}', true),
+]
+
+/// Accents in words: `\'e`.
+const LETTER_MARKS: [(str, u32); 11] = [
+    ("\"", 0x308), ("'", 0x301), (".", 0x307), ("=", 0x304), ("H", 0x30B), ("^", 0x302), ("`", 0x300), ("r", 0x30A), ("u", 0x306), ("v", 0x30C), ("~", 0x303),
+]
+
+/// Accents: the character, and whether it grows to cover what is under it.
+const ACCENTS: [(str, u32, bool); 16] = [
+    ("acute", 0x301, false), ("bar", 0x304, false), ("breve", 0x306, false), ("check", 0x30C, false),
+    ("ddddot", 0x20DC, false), ("dddot", 0x20DB, false), ("ddot", 0x308, false), ("dot", 0x307, false),
+    ("grave", 0x300, false), ("hat", 0x302, false), ("mathring", 0x30A, false), ("tilde", 0x303, false),
+    ("vec", 0x20D7, false), ("widecheck", 0x30C, true), ("widehat", 0x302, true), ("widetilde", 0x303, true),
+]
+
+/// Things drawn along the whole of an expression: 0 is a plain line. The last part is whether it goes below.
+const BARS: [(str, u32, bool); 21] = [
+    ("Overrightarrow", 0x20D7, false), ("overbrace", 0x23DE, false), ("overbracket", 0x23B4, false),
+    ("overgroup", 0x23E0, false), ("overleftarrow", 0x20D6, false), ("overleftharpoon", 0x20D0, false),
+    ("overleftrightarrow", 0x20E1, false), ("overline", 0, false), ("overparen", 0x23DC, false),
+    ("overrightarrow", 0x20D7, false), ("overrightharpoon", 0x20D1, false), ("underbar", 0, true),
+    ("underbrace", 0x23DF, true), ("underbracket", 0x23B5, true), ("undergroup", 0x23E1, true),
+    ("underleftarrow", 0x20EE, true), ("underleftrightarrow", 0x34D, true), ("underline", 0, true),
+    ("underparen", 0x23DD, true), ("underrightarrow", 0x20EF, true), ("utilde", 0x330, true),
+]
+
+const ARROWS: [(str, u32); 22] = [
+    ("xLeftarrow", 0x21D0), ("xLeftrightarrow", 0x21D4), ("xRightarrow", 0x21D2), ("xhookleftarrow", 0x21A9),
+    ("xhookrightarrow", 0x21AA), ("xleftarrow", 0x2190), ("xleftequilibrium", 0x21CB), ("xleftharpoondown", 0x21BD),
+    ("xleftharpoonup", 0x21BC), ("xleftrightarrow", 0x2194), ("xleftrightharpoons", 0x21CB), ("xlongequal", 0x3D),
+    ("xmapsto", 0x21A6), ("xrightarrow", 0x2192), ("xrightequilibrium", 0x21CC), ("xrightharpoondown", 0x21C1),
+    ("xrightharpoonup", 0x21C0), ("xrightleftarrows", 0x21C4), ("xrightleftharpoons", 0x21CC), ("xtofrom", 0x21C4),
+    ("xtwoheadleftarrow", 0x219E), ("xtwoheadrightarrow", 0x21A0),
+]
+
+const FACES: [(str, Face); 25] = [
+    ("Bbb", .Double), ("bf", .Bold), ("bm", .BoldItalic), ("bold", .Bold), ("boldsymbol", .BoldItalic),
+    ("cal", .Script), ("frak", .Fraktur), ("it", .Italic), ("mathbb", .Double), ("mathbf", .Bold),
+    ("mathbfit", .BoldItalic), ("mathcal", .Script), ("mathfrak", .Fraktur), ("mathit", .Italic),
+    ("mathnormal", .Italic), ("mathrm", .Roman), ("mathscr", .Script), ("mathsf", .Sans), ("mathsfit", .Sans),
+    ("mathtt", .Mono), ("mathup", .Roman), ("pmb", .BoldItalic), ("rm", .Roman), ("sf", .Sans), ("tt", .Mono),
+]
+
+const TEXTS: [(str, Face); 14] = [
+    ("emph", .Italic), ("hbox", .Roman), ("mbox", .Roman), ("text", .Roman), ("textbf", .Bold), ("textit", .Italic),
+    ("textmd", .Roman), ("textnormal", .Roman), ("textrm", .Roman), ("textsc", .Roman), ("textsf", .Sans),
+    ("textsl", .Italic), ("texttt", .Mono), ("textup", .Roman),
+]
+
+const SPACES: [(str, f32); 23] = [
+    (" ", 0.25), ("!", -0.16667), (",", 0.16667), (":", 0.22222), (";", 0.27778), (">", 0.22222), ("allowbreak", 0.0),
+    ("enskip", 0.5), ("enspace", 0.5), ("hfil", 0.0), ("medspace", 0.22222), ("negmedspace", -0.22222),
+    ("negthickspace", -0.27778), ("negthinspace", -0.16667), ("nobreak", 0.0), ("nobreakspace", 0.25), ("null", 0.0),
+    ("qquad", 2.0), ("quad", 1.0), ("relax", 0.0), ("space", 0.25), ("thickspace", 0.27778), ("thinspace", 0.16667),
+]
+
+const BIGS: [(str, f32, Class); 16] = [
+    ("Big", 1.8, .Ord), ("Bigg", 3.0, .Ord), ("Biggl", 3.0, .Open), ("Biggm", 3.0, .Rel), ("Biggr", 3.0, .Close),
+    ("Bigl", 1.8, .Open), ("Bigm", 1.8, .Rel), ("Bigr", 1.8, .Close), ("big", 1.2, .Ord), ("bigg", 2.4, .Ord),
+    ("biggl", 2.4, .Open), ("biggm", 2.4, .Rel), ("biggr", 2.4, .Close), ("bigl", 1.2, .Open), ("bigm", 1.2, .Rel),
+    ("bigr", 1.2, .Close),
+]
+
+const COLOURS: [(str, u32); 23] = [
+    ("black", 0x000000), ("blue", 0x3B82F6), ("brown", 0xA16207), ("cyan", 0x06B6D4), ("darkgray", 0x606060),
+    ("gold", 0xD4A017), ("gray", 0x808080), ("green", 0x22A355), ("grey", 0x808080), ("lightgray", 0xB0B0B0),
+    ("lime", 0x84CC16), ("magenta", 0xD946EF), ("maroon", 0x9F1239), ("navy", 0x1E3A8A), ("olive", 0x808000),
+    ("orange", 0xF97316), ("pink", 0xEC4899), ("purple", 0xA855F7), ("red", 0xEF4444), ("teal", 0x14B8A6),
+    ("violet", 0x8B5CF6), ("white", 0xFFFFFF), ("yellow", 0xEAB308),
+]
+
+/// The other commands the parser knows. This list is for spelling advice and completion.
+const OTHERS: [str; 107] = [
+    "Bra", "Braket", "DeclareMathOperator", "Ket", "Set", "atop", "bcancel", "begin", "binom", "bmod", "boxed", "bra",
+    "brace", "brack", "braket", "cancel", "cfrac", "choose", "clap", "cline", "color", "colorbox", "dbinom", "def",
+    "dfrac", "displaylimits", "displaystyle", "end", "ensuremath", "eqref", "fbox", "fcolorbox", "frac", "genfrac",
+    "hdashline", "hfill", "hline", "hphantom", "href", "hskip", "hspace", "kern", "ket", "label", "left", "limits",
+    "llap", "mathbin", "mathchoice", "mathclap", "mathclose", "mathinner", "mathllap", "mathop", "mathopen",
+    "mathord", "mathpunct", "mathrel", "mathrlap", "mathstrut", "middle", "mkern", "mod", "mskip", "mspace",
+    "newcommand", "newline", "nolimits", "nonumber", "not", "notag", "operatorname", "operatornamewithlimits", "over",
+    "overset", "phantom", "pmod", "pod", "providecommand", "raisebox", "ref", "renewcommand", "right", "rlap", "rule",
+    "scriptscriptstyle", "scriptstyle", "set", "smash", "sout", "sqrt", "stackrel", "substack", "tag", "tbinom",
+    "textcolor", "textstyle", "tfrac", "underset", "url", "varinjlim", "varliminf", "varlimsup", "varprojlim",
+    "vcenter", "vphantom", "xcancel",
+]
+
+/// Pairs a negated relation with the one it negates.
+const NEGATED: [(u32, u32); 40] = [
+    (0x3D, 0x2260), (0x2208, 0x2209), (0x220B, 0x220C), (0x2203, 0x2204), (0x2223, 0x2224), (0x7C, 0x2224),
+    (0x2225, 0x2226), (0x2016, 0x2226), (0x223C, 0x2241), (0x2243, 0x2244), (0x2245, 0x2247), (0x2248, 0x2249),
+    (0x2261, 0x2262), (0x3C, 0x226E), (0x3E, 0x226F), (0x2264, 0x2270), (0x2265, 0x2271), (0x2A7D, 0x2270),
+    (0x2A7E, 0x2271), (0x227A, 0x2280), (0x227B, 0x2281), (0x2282, 0x2284), (0x2283, 0x2285), (0x2286, 0x2288),
+    (0x2287, 0x2289), (0x22A2, 0x22AC), (0x22A8, 0x22AD), (0x22A9, 0x22AE), (0x2192, 0x219B), (0x2190, 0x219A),
+    (0x2194, 0x21AE), (0x21D2, 0x21CF), (0x21D0, 0x21CD), (0x21D4, 0x21CE), (0x22B2, 0x22EA), (0x22B3, 0x22EB),
+    (0x22B4, 0x22EC), (0x22B5, 0x22ED), (0x2272, 0x2274), (0x2273, 0x2275),
+]
+
+/// The character and class a command stands for.
+pub fn symbol(name: str) -> Option<(u32, Class)> {
+    let lo: u64 = 0
+    let hi = SYMBOLS.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match std.bytes.cmp(name, SYMBOLS[mid].0) {
+            .Less => { hi = mid }
+            .Greater => { lo = mid + 1 }
+            .Equal => { return .Some((SYMBOLS[mid].1, SYMBOLS[mid].2)) }
+        }
+    }
+    .None
+}
+
+/// The class of a character typed as itself.
+fn class_of(c: u32) -> Class {
+    match c {
+        '+' | '-' | '*' => .Bin
+        '=' | '<' | '>' | ':' => .Rel
+        '(' | '[' => .Open
+        ')' | ']' | '!' | '?' => .Close
+        ',' | ';' => .Punct
+        _ => {
+            if c < 0xa1 { return .Ord }
+            for s in SYMBOLS { if s.1 == c { return s.2 } }
+            .Ord
+        }
+    }
+}
+
+/// The capital A and small a of an alphabet, and the zero of its digits.
+fn alphabet(f: Face) -> (u32, u32) {
+    match f {
+        .Italic => (0x1D434, 0)
+        .Roman => (0, 0)
+        .Bold => (0x1D400, 0x1D7CE)
+        .BoldItalic => (0x1D468, 0x1D7CE)
+        .Script => (0x1D49C, 0)
+        .Fraktur => (0x1D504, 0)
+        .Double => (0x1D538, 0x1D7D8)
+        .Sans => (0x1D5A0, 0x1D7E2)
+        .Mono => (0x1D670, 0x1D7F6)
+    }
+}
+
+/// Letters that Unicode had before it gained the alphabets, and left holes for.
+const HOLES: [(u32, u32); 24] = [
+    (0x1D455, 0x210E), (0x1D49D, 0x212C), (0x1D4A0, 0x2130), (0x1D4A1, 0x2131), (0x1D4A3, 0x210B), (0x1D4A4, 0x2110),
+    (0x1D4A7, 0x2112), (0x1D4A8, 0x2133), (0x1D4AD, 0x211B), (0x1D4BA, 0x212F), (0x1D4BC, 0x210A), (0x1D4C4, 0x2134),
+    (0x1D506, 0x212D), (0x1D50B, 0x210C), (0x1D50C, 0x2111), (0x1D515, 0x211C), (0x1D51D, 0x2128), (0x1D53A, 0x2102),
+    (0x1D53F, 0x210D), (0x1D545, 0x2115), (0x1D547, 0x2119), (0x1D548, 0x211A), (0x1D549, 0x211D), (0x1D551, 0x2124),
+]
+
+/// A letter, digit or Greek letter in a given style.
+fn styled(c: u32, f: Face) -> u32 {
+    let (letters, digits) = alphabet(f)
+    let up: bool = c >= 'A' && c <= 'Z'
+    if up || c >= 'a' && c <= 'z' {
+        if letters == 0 { return c }
+        let to = if up { letters + c - 'A' } else { letters + 26 + c - 'a' }
+        for h in HOLES { if h.0 == to { return h.1 } }
+        return to
+    }
+    if c >= '0' && c <= '9' { return if digits == 0 { c } else { digits + c - '0' } }
+    // Greek: small letters lean, capitals stand, as LaTeX has it.
+    let small: u32 = match f { .Italic => 0x1D6FC, .Bold => 0x1D6C2, .BoldItalic => 0x1D736, _ => 0 }
+    let big: u32 = match f { .Bold => 0x1D6A8, .BoldItalic => 0x1D71C, _ => 0 }
+    if c >= 0x3B1 && c <= 0x3C9 && small != 0 { return small + c - 0x3B1 }
+    if c >= 0x391 && c <= 0x3A9 && big != 0 { return big + c - 0x391 }
+    if small != 0 {
+        let i: u32 = match c { 0x3F5 => 26, 0x3D1 => 27, 0x3F0 => 28, 0x3D5 => 29, 0x3F1 => 30, 0x3D6 => 31, _ => 0 }
+        if i != 0 { return small + i }
+    }
+    c
+}
+
+/// Calls `visit` with the name of every command there is, until it says to stop.
+fn each_command(visit: (str) -> bool) {
+    for x in SYMBOLS { if !visit(x.0) { return } }
+    for x in FUNCTIONS { if !visit(x.0) { return } }
+    for x in ACCENTS { if !visit(x.0) { return } }
+    for x in BARS { if !visit(x.0) { return } }
+    for x in ARROWS { if !visit(x.0) { return } }
+    for x in FACES { if !visit(x.0) { return } }
+    for x in TEXTS { if !visit(x.0) { return } }
+    for x in SPACES { if !visit(x.0) { return } }
+    for x in BIGS { if !visit(x.0) { return } }
+    for x in OTHERS { if !visit(x) { return } }
+}
+
+/// The commands that begin with `start`, for completion while typing, in order. No backslash.
+pub fn commands(start: str) -> Vec<str> {
+    let out: Vec<str> = []
+    each_command { x => { if x.starts_with(start) && is_letter(x.byte(0)) { out.push(x.clone()) }; true } }
+    out.sort()
+    out
+}
+
+/// The command nearest in spelling to one that does not exist, if any is near.
+fn nearest(name: str) -> Option<str> {
+    let best: str = ""
+    let least: u64 = if name.len() < 4 { 2 } else { 3 }
+    each_command { x => { closer(name, x, mut best, mut least); true } }
+    if best.is_empty() { .None } else { .Some(best) }
+}
+
+fn closer(name: str, to: str, mut best: str, mut least: u64) {
+    if to.len() + least <= name.len() || name.len() + least <= to.len() { return }
+    let d = distance(name, to)
+    if d < least { least = d; best = to.clone() }
+}
+
+/// How many letters to add, drop, change or swap to turn one word into another. Long words count as far.
+fn distance(a: str, b: str) -> u64 {
+    if a.len() > 23 || b.len() > 23 { return 99 }
+    let older: [u64; 24] = [0; 24]
+    let old: [u64; 24] = [0; 24]
+    for j in 0..b.len() + 1 { old[j] = j }
+    for i in 1..a.len() + 1 {
+        let row: [u64; 24] = [0; 24]
+        row[0] = i
+        for j in 1..b.len() + 1 {
+            let same: u64 = if a.byte(i - 1) == b.byte(j - 1) { 0 } else { 1 }
+            let x = std.num.min(std.num.min(old[j] + 1, row[j - 1] + 1), old[j - 1] + same)
+            if i > 1 && j > 1 && a.byte(i - 1) == b.byte(j - 2) && a.byte(i - 2) == b.byte(j - 1) { x = std.num.min(x, older[j - 2] + 1) }
+            row[j] = x
+        }
+        older = old
+        old = row
+    }
+    old[b.len()]
+}
+
+/// Whether some command starts with `name`, so more typing could make it right.
+fn begins(name: str) -> bool {
+    let found = false
+    each_command { x => { found = x.starts_with(name); !found } }
+    found
+}

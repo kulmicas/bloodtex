@@ -1,0 +1,377 @@
+/// Reads an OpenType math font: widths, the MATH table and which glyph draws a character.
+/// Every read is total. Past the end of the file it gives 0, so a broken font draws nonsense or
+/// nothing, and never traps.
+namespace tex
+
+/// Where fonts with a MATH table usually are, the best first. The library reads no files: the caller
+/// reads the first of these that exists and gives its bytes to `Font.open`.
+pub const FONT_PATHS: [str; 6] = [
+    "/System/Library/Fonts/Supplemental/STIXTwoMath.otf"
+    "/usr/share/fonts/opentype/stix/STIXTwoMath-Regular.otf"
+    "/usr/share/fonts/OTF/STIXTwoMath-Regular.otf"
+    "/usr/share/fonts/noto/NotoSansMath-Regular.ttf"
+    "/usr/share/fonts/truetype/noto/NotoSansMath-Regular.ttf"
+    "/usr/share/fonts/truetype/dejavu/DejaVuMathTeXGyre.ttf"
+]
+
+/// A range of bytes in the font file.
+@derive(Copy)
+pub struct Span { from: u64, to: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum FontError {
+    /// Not an OpenType font, or cut off before its list of tables ends.
+    NotAFont
+    /// A font, but with no MATH table, so it cannot lay out formulas.
+    NoMath
+    /// Its glyph shapes are in a format we do not read.
+    NoShapes
+}
+
+/// Where a font keeps its glyph shapes.
+@derive(Copy)
+pub enum Shapes {
+    Cff { glyphs: u64, global: u64, local: u64, fonts: u64, select: u64 }
+    Glyf { loca: Span, glyf: Span, long: bool }
+}
+
+pub struct Font {
+    data: Vec<u8>
+    upem: f32
+    count: u64
+    cmap: u64
+    hmtx: Span
+    wide: u64
+    shapes: Shapes
+    math: MathTable
+    /// Extra stem width in em, to match a bold terminal font.
+    weight: f32 = 0.0
+    /// Shapes read so far, so a glyph is read once.
+    segs: Vec<Seg> = []
+    known: Map<u64, Shape> = Map.new()
+}
+
+/// Offsets into the MATH and GSUB tables, and the MATH constants in em.
+pub struct MathTable {
+    k: [f32; 51]
+    script: f32
+    script2: f32
+    big_op: f32
+    delim_min: f32
+    degree_raise: f32
+    italics: u64
+    accents: u64
+    kerns: u64
+    variants: u64
+    overlap: f32
+    ssty: Vec<u64>
+}
+
+/// Indices into `MathTable.k`, in the order of the OpenType specification.
+pub const AXIS: u64 = 1
+pub const ACCENT_BASE: u64 = 2
+pub const SUB_DOWN: u64 = 4
+pub const SUB_TOP_MAX: u64 = 5
+pub const SUB_DROP_MIN: u64 = 6
+pub const SUP_UP: u64 = 7
+pub const SUP_UP_CRAMPED: u64 = 8
+pub const SUP_BOTTOM_MIN: u64 = 9
+pub const SUP_DROP_MAX: u64 = 10
+pub const SUBSUP_GAP: u64 = 11
+pub const SUP_BOTTOM_MAX: u64 = 12
+pub const SCRIPT_SPACE: u64 = 13
+pub const UPPER_GAP: u64 = 14
+pub const UPPER_RISE: u64 = 15
+pub const LOWER_GAP: u64 = 16
+pub const LOWER_DROP: u64 = 17
+pub const STACK_UP: u64 = 18
+pub const STACK_UP_DISPLAY: u64 = 19
+pub const STACK_DOWN: u64 = 20
+pub const STACK_DOWN_DISPLAY: u64 = 21
+pub const STACK_GAP: u64 = 22
+pub const STACK_GAP_DISPLAY: u64 = 23
+pub const NUM_UP: u64 = 28
+pub const NUM_UP_DISPLAY: u64 = 29
+pub const DEN_DOWN: u64 = 30
+pub const DEN_DOWN_DISPLAY: u64 = 31
+pub const NUM_GAP: u64 = 32
+pub const NUM_GAP_DISPLAY: u64 = 33
+pub const FRAC_RULE: u64 = 34
+pub const DEN_GAP: u64 = 35
+pub const DEN_GAP_DISPLAY: u64 = 36
+pub const OVER_GAP: u64 = 39
+pub const OVER_RULE: u64 = 40
+pub const UNDER_GAP: u64 = 42
+pub const UNDER_RULE: u64 = 43
+pub const ROOT_GAP: u64 = 45
+pub const ROOT_GAP_DISPLAY: u64 = 46
+pub const ROOT_RULE: u64 = 47
+pub const ROOT_BEFORE: u64 = 49
+pub const ROOT_AFTER: u64 = 50
+
+@inline
+fn u8_at(d: [u8], at: u64) -> u64 { if at < d.len() { d[at].to_u64() } else { 0 } }
+
+@inline
+fn u16_at(d: [u8], at: u64) -> u64 {
+    if at < d.len() && d.len() - at >= 2 { std.bytes.load_u16_be(d, at).to_u64() } else { 0 }
+}
+
+@inline
+fn i16_at(d: [u8], at: u64) -> f32 {
+    if at < d.len() && d.len() - at >= 2 { std.bytes.load_i16_be(d, at).to_f32() } else { 0.0 }
+}
+
+@inline
+fn u32_at(d: [u8], at: u64) -> u64 {
+    if at < d.len() && d.len() - at >= 4 { std.bytes.load_u32_be(d, at).to_u64() } else { 0 }
+}
+
+/// Where the font to use begins: 0, or in a collection (`.ttc`) the first that has a MATH table.
+fn pick_font(d: [u8]) -> u64 {
+    if u32_at(d, 0) != 0x74746366 { return 0 }
+    for i in 0..std.num.min(u32_at(d, 8), 64) {
+        let at = u32_at(d, 12 + i * 4)
+        if table(d, at, b"MATH") is .Some(_) { return at }
+    }
+    u32_at(d, 12)
+}
+
+/// The table called `tag` of the font at `font`, cut to what the file holds.
+fn table(d: [u8], font: u64, tag: [u8]) -> Option<Span> {
+    let n = u16_at(d, font + 4)
+    for i in 0..n {
+        let at = font + 12 + i * 16
+        if at + 16 > d.len() { return .None }
+        if d[at..at + 4] == tag {
+            let from = u32_at(d, at + 8)
+            if from >= d.len() { return .None }
+            return .Some(Span { from, to: std.num.min(from + u32_at(d, at + 12), d.len()) })
+        }
+    }
+    .None
+}
+
+/// Reads a font. The bytes are kept, and glyph shapes are read when first drawn.
+pub fn Font.open(move data: Vec<u8>) -> Font fails { FontError } {
+    let d: [u8] = data
+    let font = pick_font(d)
+    let tag = u32_at(d, font)
+    // "OTTO", 1.0, "true"
+    if tag != 0x4f54544f && tag != 0x00010000 && tag != 0x74727565 { fail .NotAFont }
+    let .Some(head) = table(d, font, b"head") else { fail .NotAFont }
+    let .Some(hhea) = table(d, font, b"hhea") else { fail .NotAFont }
+    let .Some(hmtx) = table(d, font, b"hmtx") else { fail .NotAFont }
+    let .Some(maxp) = table(d, font, b"maxp") else { fail .NotAFont }
+    let .Some(cmap) = table(d, font, b"cmap") else { fail .NotAFont }
+    let upem = u16_at(d, head.from + 18)
+    if upem < 16 || upem > 16384 { fail .NotAFont }
+    let .Some(math) = table(d, font, b"MATH") else { fail .NoMath }
+    let shapes = find_shapes(d, font, head.from)?
+    let scale = 1.0 / upem.to_f32()
+    let gsub: u64 = if table(d, font, b"GSUB") is .Some(g) { g.from } else { 0 }
+    let table = read_math(d, math.from, gsub, scale)
+    let sub = pick_cmap(d, cmap.from)
+    let count = u16_at(d, maxp.from + 4)
+    let wide = u16_at(d, hhea.from + 34)
+    Font { data: move data, upem: upem.to_f32(), count, cmap: sub, hmtx, wide, shapes, math: move table }
+}
+
+fn find_shapes(d: [u8], font: u64, head: u64) -> Shapes fails { FontError } {
+    if table(d, font, b"CFF ") is .Some(c) { return cff_shapes(d, c.from) ?? fail .NoShapes }
+    let .Some(glyf) = table(d, font, b"glyf") else { fail .NoShapes }
+    let .Some(loca) = table(d, font, b"loca") else { fail .NoShapes }
+    .Glyf { loca, glyf, long: u16_at(d, head + 50) != 0 }
+}
+
+/// The best character map: all of Unicode if there is one, else the first plane.
+fn pick_cmap(d: [u8], cmap: u64) -> u64 {
+    let best: u64 = 0
+    let rank: u64 = 0
+    for i in 0..std.num.min(u16_at(d, cmap + 2), 64) {
+        let at = cmap + u32_at(d, cmap + 4 + i * 8 + 4)
+        let r: u64 = match u16_at(d, at) { 12 => 2, 4 => 1, _ => 0 }
+        if r > rank { best = at; rank = r }
+    }
+    best
+}
+
+/// The glyph for a character, or 0 if the font has none.
+pub fn Font.glyph(f: Font, c: u32) -> u64 {
+    let d: [u8] = f.data
+    let c = c.to_u64()
+    let g: u64 = if f.cmap == 0 { 0 }
+        else if u16_at(d, f.cmap) == 12 { glyph12(d, f.cmap, c) }
+        else { glyph4(d, f.cmap, c) }
+    if g < f.count { g } else { 0 }
+}
+
+fn glyph12(d: [u8], at: u64, c: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = u32_at(d, at + 12)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let g = at + 16 + mid * 12
+        if c < u32_at(d, g) { hi = mid }
+        else if c > u32_at(d, g + 4) { lo = mid + 1 }
+        else { return u32_at(d, g + 8) + c - u32_at(d, g) }
+    }
+    0
+}
+
+fn glyph4(d: [u8], at: u64, c: u64) -> u64 {
+    if c > 0xffff { return 0 }
+    let n = u16_at(d, at + 6) / 2
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c > u16_at(d, at + 14 + mid * 2) { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == n { return 0 }
+    let start = u16_at(d, at + 16 + n * 2 + lo * 2)
+    if c < start { return 0 }
+    let delta = u16_at(d, at + 16 + n * 4 + lo * 2)
+    let spot = at + 16 + n * 6 + lo * 2
+    let skip = u16_at(d, spot)
+    if skip == 0 { return (c + delta) & 0xffff }
+    let g = u16_at(d, spot + skip + (c - start) * 2)
+    if g == 0 { 0 } else { (g + delta) & 0xffff }
+}
+
+/// How far a glyph moves the pen, in em.
+pub fn Font.advance(f: Font, g: u64) -> f32 {
+    if f.wide == 0 { return 0.0 }
+    let i = std.num.min(g, f.wide - 1)
+    u16_at(f.data, f.hmtx.from + i * 4).to_f32() / f.upem + f.weight
+}
+
+fn read_math(d: [u8], math: u64, gsub: u64, scale: f32) -> MathTable {
+    let c = math + u16_at(d, math + 4)
+    let k: [f32; 51] = [0.0; 51]
+    for i in 0..51u64 { k[i] = std.f32.clamp(i16_at(d, c + 8 + i * 4) * scale, -4.0, 4.0) }
+    let info = math + u16_at(d, math + 6)
+    let percent = fn_percent(i16_at(d, c), 0.7)
+    MathTable {
+        k,
+        script: percent,
+        script2: fn_percent(i16_at(d, c + 2), 0.55),
+        delim_min: std.f32.clamp(u16_at(d, c + 4).to_f32() * scale, 0.0, 4.0),
+        big_op: std.f32.clamp(u16_at(d, c + 6).to_f32() * scale, 0.0, 4.0),
+        degree_raise: std.f32.clamp(i16_at(d, c + 212) / 100.0, 0.0, 1.0),
+        italics: sub_at(d, info, 0),
+        accents: sub_at(d, info, 2),
+        kerns: sub_at(d, info, 6),
+        variants: math + u16_at(d, math + 8),
+        overlap: u16_at(d, math + u16_at(d, math + 8)).to_f32() * scale,
+        ssty: find_ssty(d, gsub),
+    }
+}
+
+/// A script size as a share of the text size. A senseless one gives `usual`.
+fn fn_percent(x: f32, usual: f32) -> f32 { if x >= 30.0 && x <= 100.0 { x / 100.0 } else { usual } }
+
+/// The table whose 16-bit offset is at `base + at`, or 0 if there is none.
+fn sub_at(d: [u8], base: u64, at: u64) -> u64 {
+    let off = u16_at(d, base + at)
+    if off == 0 { 0 } else { base + off }
+}
+
+/// A glyph's place in a coverage table.
+fn coverage(d: [u8], at: u64, g: u64) -> Option<u64> {
+    let kind = u16_at(d, at)
+    let lo: u64 = 0
+    let hi = u16_at(d, at + 2)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if kind == 1 {
+            let x = u16_at(d, at + 4 + mid * 2)
+            if x == g { return .Some(mid) }
+            if x < g { lo = mid + 1 } else { hi = mid }
+        } else {
+            let r = at + 4 + mid * 6
+            if g < u16_at(d, r) { hi = mid }
+            else if g > u16_at(d, r + 2) { lo = mid + 1 }
+            else { return .Some(u16_at(d, r + 4) + g - u16_at(d, r)) }
+        }
+    }
+    .None
+}
+
+/// A value in em that the font gives for some glyphs only.
+fn glyph_value(f: Font, at: u64, g: u64) -> Option<f32> {
+    if at == 0 { return .None }
+    let d: [u8] = f.data
+    let .Some(i) = coverage(d, at + u16_at(d, at), g) else { return .None }
+    if i >= u16_at(d, at + 2) { return .None }
+    .Some(i16_at(d, at + 4 + i * 4) / f.upem)
+}
+
+/// How far a slanted glyph leans out over what follows, in em.
+pub fn Font.italic(f: Font, g: u64) -> f32 { glyph_value(f, f.math.italics, g) ?? 0.0 }
+
+/// How much closer (below 0) a script may come to the corner of a glyph at `height` em: the upper
+/// right corner, or the lower right one for an index.
+pub fn Font.corner(f: Font, g: u64, index: bool, height: f32) -> f32 {
+    let base = f.math.kerns
+    if base == 0 { return 0.0 }
+    let d: [u8] = f.data
+    let .Some(i) = coverage(d, base + u16_at(d, base), g) else { return 0.0 }
+    if i >= u16_at(d, base + 2) { return 0.0 }
+    let at = sub_at(d, base, 4 + i * 8 + if index { 4 } else { 0 })
+    if at == 0 { return 0.0 }
+    let n = std.num.min(u16_at(d, at), 32)
+    let step: u64 = 0
+    while step < n && height >= i16_at(d, at + 2 + step * 4) / f.upem { step += 1 }
+    std.f32.clamp(i16_at(d, at + 2 + (n + step) * 4) / f.upem, -0.5, 0.5)
+}
+
+/// Where an accent sits over a glyph, in em from its left.
+pub fn Font.accent_at(f: Font, g: u64) -> f32 { glyph_value(f, f.math.accents, g) ?? f.advance(g) / 2.0 }
+
+/// The offset of a glyph's list of larger sizes, or 0.
+pub fn Font.growth(f: Font, g: u64, upright: bool) -> u64 {
+    let d: [u8] = f.data
+    let v = f.math.variants
+    let cover = sub_at(d, v, if upright { 2 } else { 4 })
+    if cover == 0 { return 0 }
+    let .Some(i) = coverage(d, cover, g) else { return 0 }
+    let tall = u16_at(d, v + 6)
+    if i >= u16_at(d, v + if upright { 6 } else { 8 }) { return 0 }
+    sub_at(d, v, 10 + (if upright { i } else { tall + i }) * 2)
+}
+
+/// The substitutions that give letters shapes made for small sizes.
+fn find_ssty(d: [u8], gsub: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if gsub == 0 { return out }
+    let feats = gsub + u16_at(d, gsub + 6)
+    let looks = gsub + u16_at(d, gsub + 8)
+    for i in 0..u16_at(d, feats) {
+        let rec = feats + 2 + i * 6
+        if rec + 6 > d.len() { break }
+        if d[rec..rec + 4] != b"ssty" { continue }
+        let feat = feats + u16_at(d, rec + 4)
+        for j in 0..std.num.min(u16_at(d, feat + 2), 8) {
+            let look = looks + u16_at(d, looks + 2 + u16_at(d, feat + 4 + j * 2) * 2)
+            for s in 0..std.num.min(u16_at(d, look + 4), 16) { out.push(look + u16_at(d, look + 6 + s * 2)) }
+        }
+        break
+    }
+    out
+}
+
+/// The shape of `g` made for scripts, `level` 1 or 2, or `g` itself.
+pub fn Font.small(f: Font, g: u64, level: u64) -> u64 {
+    let d: [u8] = f.data
+    for sub in f.math.ssty {
+        let .Some(i) = coverage(d, sub + u16_at(d, sub + 2), g) else { continue }
+        if i >= u16_at(d, sub + 4) { continue }
+        let set = sub + u16_at(d, sub + 6 + i * 2)
+        let n = u16_at(d, set)
+        if n == 0 { continue }
+        let to = u16_at(d, set + 2 + (std.num.min(level, n) - 1) * 2)
+        return if to < f.count { to } else { g }
+    }
+    g
+}

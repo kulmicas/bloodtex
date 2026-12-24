@@ -1,0 +1,79 @@
+/// Times the library on a file of formulas, one to a line.
+namespace demo
+
+fn bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, tex.FontError, std.Malformed } {
+    let text = std.sys.Fs.read_text(args[1])?
+    let bytes = font_bytes()?
+    let t0 = std.perf.now_ns()
+    let f = tex.Font.open(move bytes)?
+    let t1 = std.perf.now_ns()
+    let all: Vec<str> = []
+    for l in text.lines() { if l.len() > 0 && !l.starts_with("#") { all.push(l.clone()) } }
+    let cell = tex.Cell.guess(14, 32)
+    let inks = tex.Inks { text: 0xBFBDB6, faint: 0x565B66 }
+    let first: Vec<u64> = []
+    let set: Vec<u64> = []
+    let paint: Vec<u64> = []
+    let send: Vec<u64> = []
+    let whole: Vec<u64> = []
+    let wire = std.bytes.Bytes.new()
+    let pixels: u64 = 0
+    let sent: u64 = 0
+    // The first time a glyph is met its outline is read. Then the best of a few, to be rid of noise.
+    for l in all {
+        let source = std.bytes.of_str(l)
+        let best: [u64; 4] = [std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX]
+        for round in 0..7u64 {
+            wire.clear()
+            let a = std.perf.now_ns()
+            let x = tex.typeset(mut f, source, true)
+            let b = std.perf.now_ns()
+            let at = x.place_alone(cell.em(), cell)
+            let p = x.paint(mut f, at, inks)
+            let c = std.perf.now_ns()
+            p.send(7, at.cols, at.rows(), mut wire)
+            let d = std.perf.now_ns()
+            if round == 0 { first.push(d - a); pixels += p.w.to_u64() * p.h.to_u64(); sent += wire.len() }
+            best[0] = std.num.min(best[0], b - a)
+            best[1] = std.num.min(best[1], c - b)
+            best[2] = std.num.min(best[2], d - c)
+            best[3] = std.num.min(best[3], d - a)
+        }
+        set.push(best[0])
+        paint.push(best[1])
+        send.push(best[2])
+        whole.push(best[3])
+    }
+    let shelf = tex.Shelf.new(9)
+    let ask = tex.Ask { display: true, em: cell.em(), cell, text: 1, faint: 2 }
+    for l in all { let _ = shelf.show(mut f, std.bytes.of_str(l), ask, mut wire) }
+    shelf.sweep(mut wire)
+    let sources: Vec<Vec<u8>> = []
+    for l in all { sources.push(std.bytes.of_str(l)) }
+    let t2 = std.perf.now_ns()
+    for _ in 0..100u64 { for l in sources { let _ = shelf.show(mut f, l, ask, mut wire) } }
+    let t3 = std.perf.now_ns()
+    std.sys.Stdio.write_out(std.bytes.of_str("""
+${all.len()} formulas, ${pixels / all.len()} pixels and ${sent / all.len()} bytes sent each
+open the font   ${us(t1 - t0)} us
+                median     90%     worst  (us)
+first time   ${line(first)}
+again        ${line(whole)}
+  typeset    ${line(set)}
+  paint      ${line(paint)}
+  pack       ${line(send)}
+on the shelf ${(t3 - t2) / 100 / all.len()} ns each
+
+"""))?
+    0
+}
+
+fn us(ns: u64) -> str { "${ns / 1000}.${ns % 1000 / 100}" }
+
+fn line(v: Vec<u64>) -> str {
+    let s = v.clone()
+    s.sort()
+    "${pad(us(s[s.len() / 2]))}${pad(us(s[s.len() * 9 / 10]))}${pad(us(s[s.len() - 1]))}"
+}
+
+fn pad(s: str) -> str { let out = ""; for _ in s.len()..9 { out.push(" ") }; out.push(s); out }

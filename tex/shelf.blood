@@ -1,0 +1,187 @@
+/// The pictures a terminal already has, so that each is drawn and sent once.
+///
+/// `measure` says how many cells a formula takes, for laying out the text. Every frame, call `show`
+/// for each formula in sight and write its cells, then `sweep`. Send `wire` to the terminal before
+/// the frame. A formula that only moved costs a look-up. Pictures out of sight stay until there are
+/// too many, so nothing flickers.
+namespace tex
+
+/// How to draw a formula. Two asks that are equal give the same picture.
+@derive(Copy, Eq)
+pub struct Ask {
+    pub display: bool
+    /// Pixels to an em of the math.
+    pub em: f32
+    pub cell: Cell
+    pub text: u32
+    pub faint: u32
+    /// How small an inline formula may get, as a part of `em`, to fit in one row.
+    pub least: f32 = 0.8
+    /// Where the room goes that is left in the last cell: see `Formula.place`.
+    pub lean: f32 = 0.5
+    /// The most cells a display formula may be wide: a longer one is broken into lines, then shrunk as
+    /// far as `least`. 0 is no limit.
+    pub cols: u32 = 0
+}
+
+/// How a formula lies on the cells, and its number in the terminal, which is 0 if it was only
+/// measured. A display formula has no rows above its first.
+@derive(Copy)
+pub struct Shown {
+    pub id: u32
+    pub cols: u32
+    pub above: u32
+    pub below: u32
+    /// Part of it could not be read.
+    pub wrong: bool
+}
+
+/// A formula and where it stands in its picture.
+pub struct Study { pub formula: Formula, pub place: Place }
+
+pub fn Shown.rows(s: Shown) -> u32 { s.above + 1 + s.below }
+
+struct Card { source: Vec<u8>, ask: Ask, at: Place, shown: Shown, used: u64, size: u64 }
+
+pub struct Shelf {
+    cards: Vec<Card>
+    /// The hash of each card, side by side, to look through quickly.
+    hashes: Vec<u64>
+    frame: u64
+    next: u32
+    size: u64
+    /// Pictures out of sight are kept until all together take this many bytes in the terminal.
+    pub keep: u64
+    macros: Macros
+}
+
+/// How many formulas are remembered, with or without a picture.
+const MAX_CARDS: u64 = 4096
+
+/// A shelf that numbers its pictures from `first` up. Two programs in one terminal should not use the
+/// same numbers, so choose it at random, or from the process number.
+pub fn Shelf.new(first: u32) -> Shelf {
+    Shelf { cards: [], hashes: [], frame: 1, next: std.num.clamp(first, 1, MAX_ID - 1), size: 0, keep: 64_000_000, macros: Macros {} }
+}
+
+/// The commands every formula may use from now on, such as those `Macros.read_page` finds. Formulas are
+/// set anew, unless nothing changed, so it can be called after every edit.
+pub fn Shelf.set_macros(mut s: Shelf, move m: Macros, mut wire: std.bytes.Bytes) {
+    if s.macros.same(m) { return }
+    s.macros = move m
+    s.clear(mut wire)
+    s.cards.clear()
+    s.hashes.clear()
+}
+
+/// Where to break an inline formula that is wider than `cols` cells, so that the part before fits: see
+/// `break_before`.
+pub fn Shelf.break_before(s: Shelf, mut f: Font, source: [u8], ask: Ask, cols: u32) -> Option<u64> {
+    tex.break_before(mut f, s.macros, source, (cols * ask.cell.w).to_f32() / std.f32.max(ask.em, 1.0))
+}
+
+/// A formula as `show` draws it, with its tree and its notes: to find what is under a click, where a
+/// node stands, or what is wrong.
+pub fn Shelf.study(s: Shelf, mut f: Font, source: [u8], ask: Ask) -> Study {
+    let x = s.typeset(mut f, source, ask)
+    let at = x.settle_for(ask)
+    Study { formula: move x, place: at }
+}
+
+fn Shelf.typeset(s: Shelf, mut f: Font, source: [u8], ask: Ask) -> Formula {
+    let room = (ask.cols * ask.cell.w).to_f32() / std.f32.max(ask.em, 1.0)
+    typeset_with(mut f, s.macros, source, ask.display, room)
+}
+
+/// How many cells `source` takes. Nothing is painted or sent.
+pub fn Shelf.measure(mut s: Shelf, mut f: Font, source: [u8], ask: Ask) -> Shown { s.cards[s.card(mut f, source, ask)].shown }
+
+/// The picture of `source`, which is painted and sent only if the terminal does not have it.
+pub fn Shelf.show(mut s: Shelf, mut f: Font, source: [u8], ask: Ask, mut wire: std.bytes.Bytes) -> Shown {
+    let i = s.card(mut f, source, ask)
+    s.cards[i].used = s.frame
+    let shown = s.cards[i].shown
+    if shown.id != 0 { return shown }
+    let p = s.typeset(mut f, source, ask).paint(mut f, s.cards[i].at, Inks { text: ask.text, faint: ask.faint })
+    shown.id = s.next
+    s.next = if s.next + 1 >= MAX_ID { 1 } else { s.next + 1 }
+    p.send(shown.id, shown.cols, shown.rows(), mut wire)
+    s.cards[i].shown = shown
+    s.cards[i].size = p.data.len()
+    s.size += p.data.len()
+    shown
+}
+
+fn Formula.settle_for(x: Formula, ask: Ask) -> Place {
+    if ask.display { x.place_alone(ask.fitting(x.w), ask.cell) } else { x.place(ask.em, ask.cell, ask.least, ask.lean) }
+}
+
+/// Smaller, if that is what it takes to keep to `cols`.
+fn Ask.fitting(a: Ask, w: f32) -> f32 {
+    if a.cols == 0 { return a.em }
+    std.f32.clamp((a.cols * a.cell.w).to_f32() / std.f32.max(w, 0.01), a.em * a.least, a.em)
+}
+
+fn Shelf.card(mut s: Shelf, mut f: Font, source: [u8], ask: Ask) -> u64 {
+    let h = hash_of(source, ask)
+    for i in 0..s.hashes.len() {
+        if s.hashes[i] == h && s.cards[i].ask == ask && s.cards[i].source.view_of() == source { return i }
+    }
+    let x = s.typeset(mut f, source, ask)
+    let at = x.settle_for(ask)
+    let wrong = false
+    for n in x.tree.notes { if !n.unfinished { wrong = true } }
+    let shown = Shown { id: 0, cols: at.cols, above: at.above, below: at.below, wrong }
+    s.cards.push(Card { source: source.to_vec(), ask, at, shown, used: s.frame, size: 0 })
+    s.hashes.push(h)
+    s.cards.len() - 1
+}
+
+/// Ends a frame. Pictures that are out of sight are forgotten, the longest unseen first, until the
+/// rest are within `keep`. They are no longer on the screen, so `wire` may go out at any time.
+pub fn Shelf.sweep(mut s: Shelf, mut wire: std.bytes.Bytes) {
+    while s.size > s.keep {
+        let old = s.oldest(true) ?? { break }
+        s.drop_picture(old, mut wire)
+    }
+    while s.cards.len() > MAX_CARDS {
+        let old = s.oldest(false) ?? { break }
+        s.drop_picture(old, mut wire)
+        let _ = try s.cards.swap_remove(old)
+        let _ = try s.hashes.swap_remove(old)
+    }
+    s.frame += 1
+}
+
+/// The card unseen for longest, if it was not in sight in this frame.
+fn Shelf.oldest(s: Shelf, painted: bool) -> Option<u64> {
+    let old: Option<u64> = .None
+    let used = s.frame
+    for i in 0..s.cards.len() {
+        if s.cards[i].used < used && (!painted || s.cards[i].shown.id != 0) { used = s.cards[i].used; old = .Some(i) }
+    }
+    old
+}
+
+fn Shelf.drop_picture(mut s: Shelf, i: u64, mut wire: std.bytes.Bytes) {
+    if s.cards[i].shown.id == 0 { return }
+    send_forget(s.cards[i].shown.id, mut wire)
+    s.size -= s.cards[i].size
+    s.cards[i].size = 0
+    s.cards[i].shown.id = 0
+}
+
+/// Forgets every picture: when leaving, or when the terminal may have lost them, as after it was
+/// attached anew. The next frame sends again what is in sight.
+pub fn Shelf.clear(mut s: Shelf, mut wire: std.bytes.Bytes) { for i in 0..s.cards.len() { s.drop_picture(i, mut wire) } }
+
+/// Bytes of pixels the terminal holds for this shelf.
+pub fn Shelf.held(s: Shelf) -> u64 { s.size }
+
+@overflow(wrap)
+fn hash_of(source: [u8], ask: Ask) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325
+    for b in source { h = (h ^ b.to_u64()) * 0x100_0000_01B3 }
+    h = (h ^ ask.text.to_u64()) * 0x100_0000_01B3
+    (h ^ ask.cell.h.to_u64() ^ ask.cols.to_u64() << 40 ^ if ask.display { 1 << 32 } else { 0 }) * 0x100_0000_01B3
+}

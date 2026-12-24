@@ -1,0 +1,160 @@
+/// A formula that is drawn at every key, with what is wrong with it and where.
+namespace demo
+
+/// What `--play` types.
+const SCRIPT: [str; 6] = [
+    r"\forall \varepsilon > 0\; \exists \delta > 0 : |x - a| < \delta \implies |f(x) - f(a)| < \varepsilon"
+    r"\sum_{k=0}^{n} \binom{n}{k} x^k = (1 + x)^n"
+    r"\begin{bmatrix} 1 & 2 \\ 3 & 4 \end{bmatrix} \xrightarrow{R_2 \to R_2 - 3R_1} \begin{bmatrix} 1 & 2 \\ 0 & -2 \end{bmatrix}"
+    r"|x| = \begin{cases} x & \text{if } x \ge 0 \\ -x & \text{otherwise} \end{cases}"
+    r"\int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}"
+    r"\sqrt{\frac{a^2 + b^2}{2}} \ge \frac{a + b}{2} \alhpa"
+]
+const KEY_NS: u64 = 55_000_000
+
+fn type_formula(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let play = args.contains("--play")
+    let s = Stage.new()
+    s.light = args.contains("--light")
+    let h = terminal.Host.open()
+    let size = h.size()
+    let u = terminal.Screen.from_caps(terminal.caps_from_env(), ui.tokens.Theme.Dark, size.ws_col, size.ws_row)
+    s.fit(size)
+    let _ = h.write(question())
+    let buf: Vec<u8> = Vec.filled(65536, 0)
+    let source = if args.len() > 1 && !args[args.len() - 1].starts_with("--") { args[args.len() - 1].clone() } else { "" }
+    let at = source.len()
+    let part: u64 = 0
+    let typed: u64 = 0
+    let next_key = std.perf.now_ns() + 700_000_000
+    let dirty = false
+    let frames: u64 = 0
+    let quit = false
+    let took: u64 = 0
+    while !quit {
+        if dirty {
+            dirty = false
+            took = draw_typing(mut s, mut u.grid, source, at, took)
+            s.shelf.sweep(mut s.wire)
+            if s.wire.len() > 0 { let _ = h.write(s.wire); s.wire.clear() }
+            frames += 1
+            let n = u.present(frames)
+            if !h.show(mut u, n) { break }
+        }
+        let n = h.read(u.wait_deadline(if play { next_key } else { 0 }), mut buf)
+        if n < 0 { break }
+        if play && std.perf.now_ns() >= next_key {
+            dirty = true
+            next_key = std.perf.now_ns() + KEY_NS
+            let line: str = SCRIPT[part % SCRIPT.len()].clone()
+            if typed > line.len() { typed = 0; part += 1; source = ""; at = 0 } else if typed < line.len() {
+                source.push(line[typed..typed + 1])
+                typed += 1
+                at = source.len()
+                if typed == line.len() { next_key += 2_500_000_000 }
+            } else { typed += 1 }
+        }
+        u.keys_from_host(h)
+        loop {
+            let ev = u.read_event(buf.view_range(0, n.to_u64()))
+            match ev {
+                .None => break
+                .Unknown { span } => {
+                    let from = span.off.to_u64()
+                    if contains(u.rx.view_range(from, from + span.len.to_u64()), b"Gi=31;OK") { s.pictures = true; dirty = true }
+                }
+                .DeviceAttrs => dirty = true
+                .Resize { .. } => { let z = h.size(); u.fit(z.ws_col, z.ws_row); s.fit(z); terminal.redraw(mut u.grid, mut u.enc); dirty = true }
+                .Paste { span } => {
+                    let from = span.off.to_u64()
+                    let text = std.text.from_utf8_lossy(u.rx.view_range(from, from + span.len.to_u64()))
+                    source = "${source[..at]}$text${source[at..]}"
+                    at += text.len()
+                    dirty = true
+                }
+                .Key { code, kind, mods, .. } => {
+                    if kind == terminal.KEY_RELEASE { continue }
+                    dirty = true
+                    if code == terminal.KEY_ESCAPE || (code == 'c' && mods == terminal.MOD_CTRL) { quit = true; break }
+                    if code == 't' && mods == terminal.MOD_CTRL { s.light = !s.light; continue }
+                    if code == 'u' && mods == terminal.MOD_CTRL { source = ""; at = 0; continue }
+                    if code == terminal.KEY_LEFT { if at > 0 { at = source.floor_char_boundary(at - 1) }; continue }
+                    if code == terminal.KEY_RIGHT { if at < source.len() { at += 1; while !source.is_char_boundary(at) { at += 1 } }; continue }
+                    if code == terminal.KEY_HOME { at = 0; continue }
+                    if code == terminal.KEY_END { at = source.len(); continue }
+                    if code == terminal.KEY_BACKSPACE {
+                        if at > 0 { let from = source.floor_char_boundary(at - 1); source = "${source[..from]}${source[at..]}"; at = from }
+                        continue
+                    }
+                    if mods & ~terminal.MOD_SHIFT != 0 || code < 32 || code == 127 || code >= 0xE000 && code < 0xF900 || code > 0x10_FFFF { continue }
+                    let c = std.text.from_scalar(code)
+                    source = "${source[..at]}$c${source[at..]}"
+                    at += c.len()
+                }
+                _ => {}
+            }
+        }
+    }
+    s.wire.clear()
+    s.shelf.clear(mut s.wire)
+    let _ = h.write(s.wire)
+    let _ = h.close()
+    0
+}
+
+/// Draws the source, the formula and the notes. Gives how long the formula took, in nanoseconds.
+fn draw_typing(mut s: Stage, mut g: terminal.Grid, source: str, at: u64, took: u64) -> u64 needs { std.sys.Fs, std.sys.Env } {
+    let t = s.theme()
+    let back = terminal.hex_color(t.back)
+    let plain = terminal.style_fg_bg(terminal.hex_color(t.text), back)
+    let faint = terminal.style_fg_bg(terminal.hex_color(t.faint), back)
+    let red = terminal.style_fg_bg(terminal.hex_color(t.wrong), back)
+    let all = terminal.clip_rect(g)
+    let wide = all.w.to_u64()
+    terminal.clear_rect(mut g, all, plain)
+    if wide < 12 || all.h < 8 { return 0 }
+    s.load()
+    if s.font.len() == 0 { let _ = terminal.put_str(mut g, 2, 1, "no font for math was found", red); return 0 }
+    // The source, in as many rows as it takes, with the place of the next key turned round.
+    let row_of: Vec<(u64, u64)> = []
+    let col: u64 = 2
+    let row: u64 = 1
+    let i: u64 = 0
+    while i <= source.len() {
+        if col >= wide - 2 { col = 2; row += 1 }
+        let to = i + 1
+        while to < source.len() && !source.is_char_boundary(to) { to += 1 }
+        for _ in i..to { row_of.push((col, row)) }
+        let style = if i == at { terminal.style_fg_bg(back, terminal.hex_color(t.text)) } else { terminal.style_fg_bg(terminal.hex_color(t.code), back) }
+        let _ = if i < source.len() { terminal.put_str(mut g, col, row, source[i..to], style) } else { terminal.put_str(mut g, col, row, " ", style) }
+        col += 1
+        i = to
+    }
+    let start = std.perf.now_ns()
+    let x = tex.typeset(mut s.font[0], std.bytes.of_str(source), true)
+    let y = row + 2
+    // The notes stand under the source, those that matter most first.
+    let shown: u64 = 0
+    for pass in 0..2u64 { for n in x.tree.notes {
+        if n.unfinished != (pass == 1) || shown >= 4 { continue }
+        if !n.unfinished { for k in n.at.to_u64()..std.num.max(n.end.to_u64(), n.at.to_u64() + 1) { if k < source.len() && source.is_char_boundary(k) {
+            let (c, r) = row_of[k]
+            let to = k + 1
+            while to < source.len() && !source.is_char_boundary(to) { to += 1 }
+            if k != at { let _ = terminal.put_str(mut g, c, r, source[k..to], terminal.style_full(terminal.hex_color(t.wrong), back, terminal.ATTR_UNDERLINE)) }
+        } } }
+        let _ = terminal.put_str_clipped(mut g, 2, y + shown, wide - 4, n.text, if n.unfinished { faint } else { red })
+        shown += 1
+    } }
+    let typeset_ns = std.perf.now_ns() - start
+    if !s.pictures { let _ = terminal.put_str(mut g, 2, y + 5, "this terminal shows no pictures", faint); return typeset_ns }
+    let ask = s.ask(true, false, 0)
+    ask.em = ask.em * 1.6
+    let from = std.perf.now_ns()
+    let p = s.shelf.show(mut s.font[0], std.bytes.of_str(source), ask, mut s.wire)
+    let spent = std.perf.now_ns() - from
+    if source.len() > 0 { put_picture(mut g, all, 2, (y + 5).to_i64(), p, back) }
+    let us = if spent > 20_000 { spent } else { took } / 1000
+    let _ = terminal.put_str(mut g, 2, all.h.to_u64() - 1, "$us us to read, lay out, paint and pack    ctrl-t theme  ctrl-u clear  esc leave", faint)
+    if spent > 20_000 { spent } else { took }
+}

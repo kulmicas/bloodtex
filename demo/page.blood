@@ -1,0 +1,248 @@
+/// A Markdown page with its math typeset in the text. It is a demo of the pictures, and knows only as
+/// much Markdown as homework needs.
+namespace demo
+
+/// Words or a formula in a row. Of a formula, `from` and `to` are the LaTeX without its dollars, and
+/// `close` is whether something is joined to its end.
+@derive(Copy)
+struct Piece { from: u64, to: u64, col: u64, look: u8, math: bool, two: bool = false, close: bool = false }
+
+/// A row of text, with the rows that formulas in it need above and below. `y` is where the text stands.
+@derive(Copy)
+struct Line { from: u64, to: u64, y: u64, alone: bool }
+
+const PLAIN: u8 = 0
+const BOLD: u8 = 1
+const HEAD: u8 = 2
+const CODE: u8 = 3
+
+struct Page { text: str, pieces: Vec<Piece>, lines: Vec<Line>, tall: u64, wide: u64 }
+
+/// What is under way while a paragraph is laid out.
+struct Flow { col: u64, indent: u64, first: u64, glue: u64, above: u64, below: u64 }
+
+fn Page.layout(mut p: Page, mut s: Stage, wide: u64) needs { std.sys.Fs, std.sys.Env } {
+    p.wide = wide
+    p.pieces.clear()
+    p.lines.clear()
+    p.tall = 0
+    let text = std.bytes.of_str(p.text)
+    s.shelf.set_macros(tex.Macros.read_page(text), mut s.wire)
+    let i: u64 = 0
+    let fence = false
+    while i < text.len() {
+        let end = line_end(text, i)
+        if starts(text, i, "```") { fence = !fence; i = end + 1; continue }
+        if fence {
+            let f = Flow { col: 2, indent: 2, first: p.pieces.len(), glue: p.pieces.len(), above: 0, below: 0 }
+            p.pieces.push(Piece { from: i, to: end, col: 2, look: CODE, math: false })
+            p.finish(mut f)
+            i = end + 1
+            continue
+        }
+        if all_blank(text, i, end) { p.tall += 1; i = end + 1; continue }
+        let look = PLAIN
+        let f = Flow { col: 0, indent: 0, first: p.pieces.len(), glue: p.pieces.len(), above: 0, below: 0 }
+        if text[i] == '#' {
+            look = HEAD
+            while i < end && (text[i] == '#' || text[i] == ' ') { i += 1 }
+        } else {
+            // The mark of a list item hangs before its text.
+            let k = i
+            while k < end && text[k] == ' ' { k += 1 }
+            let n = k
+            if text[k] == '-' || text[k] == '*' { n += 1 } else { while n < end && (is_digit(text[n]) || text[n] == '(' || (n > k && n < k + 3 && text[n] >= 'a' && text[n] <= 'e' && text[k] == '(')) { n += 1 }; if n > k && n < end && (text[n] == '.' || text[n] == ')') { n += 1 } else { n = k } }
+            if n > k && n < end && text[n] == ' ' {
+                p.pieces.push(Piece { from: k, to: n, col: k - i, look: BOLD, math: false })
+                f.col = n + 1 - i
+                f.indent = f.col
+                f.glue = p.pieces.len()
+                i = n + 1
+            }
+        }
+        // A paragraph runs over lines until one that is empty or begins something else.
+        let stop = end
+        while look != HEAD && stop < text.len() {
+            let next = stop + 1
+            if next >= text.len() { break }
+            let e = line_end(text, next)
+            if all_blank(text, next, e) || text[next] == '#' || starts(text, next, "- ") || starts(text, next, "```") || (is_digit(text[next]) && next + 1 < e && text[next + 1] == '.') || starts(text, next, "(") { if !inside_display(text, i, next) { break } }
+            stop = e
+        }
+        p.flow(mut s, mut f, text, i, stop, look)
+        i = stop + 1
+    }
+}
+
+/// Lays out one paragraph.
+fn Page.flow(mut p: Page, mut s: Stage, mut f: Flow, text: [u8], at: u64, stop: u64, base: u8) needs { std.sys.Fs, std.sys.Env } {
+    let i = at
+    let look = base
+    let para: [u8] = text[..stop]
+    let math = tex.find_math(para, i)
+    while i < stop {
+        if math is .Some(m) { if m.at == i {
+            let close = m.end < stop && text[m.end] != ' ' && text[m.end] != '\n'
+            s.load()
+            if s.pictures && s.font.len() > 0 {
+                if m.display {
+                    let shown = s.shelf.measure(mut s.font[0], para[m.from..m.to], s.ask(true, close, p.wide))
+                    p.finish(mut f)
+                    let col = if shown.cols.to_u64() < p.wide { (p.wide - shown.cols.to_u64()) / 2 } else { 0 }
+                    p.pieces.push(Piece { from: m.from, to: m.to, col, look, math: true, two: true, close })
+                    p.lines.push(Line { from: p.pieces.len() - 1, to: p.pieces.len(), y: p.tall, alone: true })
+                    p.tall += shown.rows().to_u64()
+                    f.first = p.pieces.len()
+                    f.glue = f.first
+                    f.col = f.indent
+                    // What follows on the line begins a new row.
+                    i = m.end
+                    while i < stop && (text[i] == ' ' || text[i] == '\n') { i += 1 }
+                } else {
+                    p.inline(mut s, mut f, para, m.from, m.to, look, close)
+                    i = m.end
+                }
+            } else {
+                p.add(mut f, Piece { from: m.at, to: m.end, col: f.col, look: CODE, math: false }, m.end - m.at, flat())
+                i = m.end
+            }
+            math = tex.find_math(para, i)
+            continue
+        } }
+        let c = text[i]
+        if c == ' ' || c == '\n' {
+            if f.col > f.indent { f.col += 1 }
+            f.glue = p.pieces.len()
+            i += 1
+            continue
+        }
+        if c == '*' && i + 1 < stop && text[i + 1] == '*' { look = if look == BOLD { base } else { BOLD }; i += 2; continue }
+        if c == '`' {
+            let k = i + 1
+            while k < stop && text[k] != '`' { k += 1 }
+            if k < stop { p.add(mut f, Piece { from: i + 1, to: k, col: f.col, look: CODE, math: false }, cells_of(p.text, i + 1, k), flat()); i = k + 1; continue }
+        }
+        if c == '\\' && i + 1 < stop { i += 1 }
+        let k = i + 1
+        let limit = if math is .Some(m) { m.at } else { stop }
+        while k < limit && text[k] != ' ' && text[k] != '\n' && text[k] != '`' && text[k] != '\\' && !(text[k] == '*' && k + 1 < stop && text[k + 1] == '*') { k += 1 }
+        p.add(mut f, Piece { from: i, to: k, col: f.col, look, math: false }, cells_of(p.text, i, k), flat())
+        i = k
+    }
+    p.finish(mut f)
+}
+
+/// Adds a formula to the row. One that is longer than a row goes on in the next.
+fn Page.inline(mut p: Page, mut s: Stage, mut f: Flow, text: [u8], at: u64, to: u64, look: u8, close: bool) {
+    let from = at
+    loop {
+        let ask = s.ask(false, close, 0)
+        let shown = s.shelf.measure(mut s.font[0], text[from..to], ask)
+        let cols = shown.cols.to_u64()
+        let row = p.wide - std.num.min(f.indent, p.wide)
+        let cut: Option<u64> = .None
+        if cols > row {
+            let part = s.ask(false, false, 0)
+            let left = p.wide - std.num.min(f.col, p.wide)
+            if left > row / 3 { cut = s.shelf.break_before(mut s.font[0], text[from..to], part, left.to_u32()) }
+            if cut.is_none() { cut = s.shelf.break_before(mut s.font[0], text[from..to], part, row.to_u32()) }
+            if cut is .Some(n) {
+                let first = s.shelf.measure(mut s.font[0], text[from..from + n], part)
+                p.add(mut f, Piece { from, to: from + n, col: f.col, look, math: true }, first.cols.to_u64(), first)
+                p.finish(mut f)
+                from += n
+                continue
+            }
+        }
+        p.add(mut f, Piece { from, to, col: f.col, look, math: true, close }, cols, shown)
+        return
+    }
+}
+
+fn flat() -> tex.Shown { tex.Shown { id: 0, cols: 0, above: 0, below: 0, wrong: false } }
+
+/// Adds a piece to the row, which with what it is joined to goes to the next row if it does not fit.
+fn Page.add(mut p: Page, mut f: Flow, piece: Piece, wide: u64, shown: tex.Shown) {
+    if f.col + wide > p.wide && f.glue > f.first {
+        let back = if f.glue < p.pieces.len() { p.pieces[f.glue].col } else { f.col } - f.indent
+        let glue = f.glue
+        let rest: Vec<Piece> = p.pieces.slice(glue, p.pieces.len())
+        p.pieces.truncate(glue)
+        p.finish(mut f)
+        for r in rest { let q = r; q.col -= back; p.pieces.push(q) }
+        f.glue = f.first
+        f.col = piece.col - back
+    }
+    let q = piece
+    q.col = f.col
+    p.pieces.push(q)
+    f.col += wide
+    f.above = std.num.max(f.above, shown.above.to_u64())
+    f.below = std.num.max(f.below, shown.below.to_u64())
+}
+
+/// Ends the row.
+fn Page.finish(mut p: Page, mut f: Flow) {
+    if p.pieces.len() > f.first {
+        p.lines.push(Line { from: f.first, to: p.pieces.len(), y: p.tall + f.above, alone: false })
+        p.tall += f.above + 1 + f.below
+    }
+    f.first = p.pieces.len()
+    f.glue = f.first
+    f.col = f.indent
+    f.above = 0
+    f.below = 0
+}
+
+/// Draws the page on `on`, from row `top` of it.
+fn Page.draw(p: Page, mut s: Stage, mut g: terminal.Grid, on: ui.tokens.Area, top: u64) {
+    let t = s.theme()
+    let back = terminal.hex_color(t.back)
+    terminal.clear_rect(mut g, on, terminal.style_fg_bg(terminal.hex_color(t.text), back))
+    let text = std.bytes.of_str(p.text)
+    for l in p.lines {
+        let y = on.y.to_i64() + l.y.to_i64() - top.to_i64()
+        // Formulas reach a few rows further than their text.
+        if y > (on.y + on.h).to_i64() + 40 || y < on.y.to_i64() - 60 { continue }
+        for k in l.from..l.to {
+            let q = p.pieces[k]
+            if q.math {
+                let source: [u8] = text.view_of()[q.from..q.to]
+                let ask = s.ask(q.two, q.close, if q.two { p.wide } else { 0 })
+                let size = s.shelf.measure(mut s.font[0], source, ask)
+                let from = y - size.above.to_i64()
+                // Only what is in sight is painted and sent.
+                if from + size.rows().to_i64() <= on.y.to_i64() || from >= (on.y + on.h).to_i64() { continue }
+                let shown = s.shelf.show(mut s.font[0], source, ask, mut s.wire)
+                put_picture(mut g, on, on.x.to_i64() + q.col.to_i64(), from, shown, back)
+            } else if y >= on.y.to_i64() && y < (on.y + on.h).to_i64() && q.col < on.w.to_u64() {
+                let c = if q.look == HEAD { t.head } else if q.look == CODE { t.code } else { t.text }
+                let attr = if q.look == HEAD || q.look == BOLD { terminal.ATTR_BOLD } else { terminal.ATTR_NONE }
+                let _ = terminal.put_str_range(mut g, on.x.to_u64() + q.col, y.to_u64(), on.w.to_u64() - q.col, p.text, q.from, q.to, terminal.style_full(terminal.hex_color(c), back, attr))
+            }
+        }
+    }
+}
+
+fn line_end(t: [u8], at: u64) -> u64 { let i = at; while i < t.len() && t[i] != '\n' { i += 1 }; i }
+
+fn all_blank(t: [u8], from: u64, to: u64) -> bool { for i in from..to { if t[i] != ' ' && t[i] != '\t' && t[i] != '\r' { return false } }; true }
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn starts(t: [u8], at: u64, s: str) -> bool { at + s.len() <= t.len() && t[at..at + s.len()] == std.bytes.of_str(s).view_of() }
+
+/// Whether `$$` is open at `to`, counting from `from`.
+fn inside_display(t: [u8], from: u64, to: u64) -> bool {
+    let n: u64 = 0
+    let i = from
+    while i + 1 < to { if t[i] == '\\' { i += 2 } else if t[i] == '$' && t[i + 1] == '$' { n += 1; i += 2 } else { i += 1 } }
+    n % 2 == 1
+}
+
+/// How many cells the text takes, near enough for a demo: one for each character.
+fn cells_of(s: str, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in from..to { if s.byte(i) & 0xC0 != 0x80 { n += 1 } }
+    n
+}

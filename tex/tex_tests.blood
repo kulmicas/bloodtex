@@ -1,0 +1,394 @@
+/// Tests of the whole way from LaTeX to a terminal. Those that draw need one of the fonts in
+/// `FONT_PATHS`, and one test fails if there is none.
+namespace tex
+
+fn test_font() -> Vec<Font> needs { std.sys.Fs } {
+    for path in FONT_PATHS {
+        let bytes = std.sys.Fs.read(path) catch { _ => { continue } }
+        let f = Font.open(move bytes) catch { _ => { continue } }
+        return [move f]
+    }
+    []
+}
+
+test "there is a font to test with" { provide { std.sys.Host } { assert test_font().len() == 1 } }
+
+fn read_tree(s: str) -> Tree { parse(std.bytes.of_str(s), true) }
+
+fn notes_of(s: str) -> Vec<str> { let out: Vec<str> = []; for n in read_tree(s).notes { out.push("${n.at}-${n.end}${if n.unfinished { "~" } else { "" }} ${n.text}") }; out }
+
+const HERE: Ask = Ask { display: false, em: 26.0, cell: Cell { w: 14, h: 32, base: 25 }, text: 0x112233, faint: 0x445566 }
+
+test "the symbols are in order, so that they can be searched" {
+    for i in 1..SYMBOLS.len() { assert std.bytes.cmp(SYMBOLS[i - 1].0, SYMBOLS[i].0) is .Less }
+    assert symbol("alpha") == .Some((0x3B1, .Ord))
+    assert symbol("nope") is .None
+}
+
+test "what a student writes is read without complaint" {
+    for s in [
+        r"\forall \varepsilon > 0\; \exists \delta > 0 : |x - a| < \delta \implies |f(x) - f(a)| < \varepsilon"
+        r"\left[ \begin{array}{cc|c} 1 & 0 & 5 \\ 0 & 1 & -2 \end{array} \right] \xrightarrow{R_2 \to R_2 - 3R_1} A"
+        r"f(x) = \begin{cases} 1 & \text{if $x > 0$} \\ 0 & \text{otherwise} \end{cases}"
+        r"\begin{align*} a &= b \\ &= c \tag{1} \end{align*}"
+        r"\left\{ \frac{p}{q} \;\middle|\; q \ne 0 \right\}, \binom{n}{k}, a \equiv b \pmod{n}, 7 \nmid 15, \lfloor x \rfloor"
+        r"{}_nC_k = {n \choose k}, x'^2, \sqrt[3]{x}, \overline{A \cup B}, \underbrace{a+b}_{2}"
+    ] { assert notes_of(s) == [] }
+}
+
+test "mistakes are told where they are, in words" {
+    assert notes_of(r"x + \alhpa") == [r"4-10 There is no command \alhpa. Did you mean \alpha?"]
+    assert notes_of(r"\frac{1}{2") == ["8-9~ This { is never closed. Add a } where it should end."]
+    assert notes_of(r"\left( x")[0].starts_with("0-5~ This \\left has no \\right")
+    assert notes_of(r"\begin{bmatrix} 1 \end{pmatrix}")[0].contains("They should match.")
+    assert notes_of(r"\begin{matrx} 1 & 2 \end{matrx}") == ["6-13 There is no block called matrx. Try pmatrix, bmatrix, cases or aligned."]
+    assert read_tree(r"x^").notes[0].unfinished
+}
+
+test "half a command is not a mistake yet" {
+    for s in [r"\", r"\al", r"\fra", r"\frac{", r"\begin{bm", r"\begin{bmatrix} 1 & 2 \\", r"a_{i"] {
+        for n in read_tree(s).notes { assert n.unfinished }
+    }
+}
+
+test "every beginning of a formula can be read and drawn" {
+    provide { std.sys.Host } {
+        let fonts = test_font()
+        for f in mut fonts {
+            let s = std.bytes.of_str(r"\left[ \begin{array}{c|c} \frac{1}{2} & \sqrt[3]{x^2} \end{array} \right] \xrightarrow[b]{a} \text{é $y$} \hat{\mathbf{v}}_i^{2}")
+            for i in 0..s.len() + 1 {
+                let x = typeset(mut f, s.view_of()[..i], true)
+                assert x.w >= 0.0 && x.w < 100.0
+                for n in x.tree.notes { assert n.unfinished && n.end.to_u64() <= i }
+            }
+        }
+    }
+}
+
+test "deep and long input ends early, and says so" {
+    for piece in ["{", r"\frac", r"\hat", r"\text{", r"\left(", r"x^{", r"\sqrt[", r"\begin{matrix}", r"\overset{"] {
+        let s: str = ""
+        for _ in 0..3000u64 { s.push(piece) }
+        let t = read_tree(s)
+        assert t.nodes.len() < 30_000 && t.notes.len() > 0
+    }
+}
+
+test "a place in the source leads to its part of the formula, and back" {
+    let t = read_tree(r"\frac{ab}{c} + x")
+    let b = t.nodes[t.at_source(7)]
+    assert b.at == 7 && b.end == 8
+    let x = t.nodes[t.at_source(15)]
+    assert x.at == 15
+    let slots = read_tree(r"\frac{}{x_}").slots()
+    assert slots.len() == 2
+}
+
+test "dollars are math only where Pandoc says so" {
+    let text = std.bytes.of_str("It is $$5 or $$10. But $$x$$, `$$y$$` and \\$$z$$ then $$$$a\n+b$$$$ and $$ no$$.\n```\n$$code$$\n```\n$$c$$\n\n$$open\n\nend$$")
+    let found: Vec<str> = []
+    let at: u64 = 0
+    while find_math(text, at) is .Some(m) { found.push("${m.display} ${std.text.from_utf8_lossy(text.view_of()[m.from..m.to])}"); at = m.end }
+    assert found == ["false x", "true a\n+b", "false c"]
+}
+
+test "a dollar in code does not close what a price opened" {
+    assert find_math(std.bytes.of_str("It costs $$5 or $$10, and neither is `x$$`."), 0) is .None
+    assert find_math(std.bytes.of_str("$$\\text{``so''} x$$"), 0) is .Some(_)
+}
+
+test "a formula in the text keeps to one row if it can" {
+    provide { std.sys.Host } {
+        let fonts = test_font()
+        for f in mut fonts {
+            let s = Shelf.new(1)
+            for one in ["x", "x^2 + y_1", r"f\colon A \to B", r"\forall x \in \mathbb{R}", r"\overline{A \cup B}", r"\sqrt{2}", r"|\mathcal{P}(S)| = 2^{|S|}", r"\gcd(p, q) = 1"] {
+                let p = s.measure(mut f, std.bytes.of_str(one), HERE)
+                assert p.above == 0 && p.below == 0 && p.id == 0
+            }
+            let tall = s.measure(mut f, std.bytes.of_str(r"\begin{pmatrix} 1 \\ 2 \\ 3 \end{pmatrix}"), HERE)
+            assert tall.above >= 1 && tall.below >= 1
+        }
+    }
+}
+
+test "a formula made smaller to fit a row fits it at every size" {
+    provide { std.sys.Host } {
+        let fonts = test_font()
+        for f in mut fonts {
+            let x = typeset(mut f, std.bytes.of_str(r"\sqrt{2}_y"), false)
+            let shrunk: u64 = 0
+            for i in 0..400u64 {
+                let em = 20.0 + i.to_f32() * 0.05
+                let p = x.place(em, HERE.cell, 0.01, 0.5)
+                assert p.above == 0 && p.below == 0
+                if p.em < em { shrunk += 1 }
+            }
+            assert shrunk > 50
+        }
+    }
+}
+
+test "the same formula gives the same pixels" {
+    provide { std.sys.Host } {
+        let fonts = test_font()
+        for f in mut fonts {
+            let source = std.bytes.of_str(r"\sum_{i=1}^n \frac{i}{2}")
+            let x = typeset(mut f, source, true)
+            let at = x.place_alone(26.0, HERE.cell)
+            let a = x.paint(mut f, at, Inks { text: 0x112233, faint: 0 })
+            f.forget()
+            let b = typeset(mut f, source, true).paint(mut f, at, Inks { text: 0x112233, faint: 0 })
+            assert a.data == b.data
+            let inked: u64 = 0
+            for i in 0..a.data.len() / 4 { if a.data[i * 4 + 3] > 0 { inked += 1; assert a.data[i * 4] == 0x11 && a.data[i * 4 + 1] == 0x22 && a.data[i * 4 + 2] == 0x33 } }
+            assert inked > 200
+        }
+    }
+}
+
+test "a terminal gets the picture, and its cells show it" {
+    provide { std.sys.Host } {
+        let fonts = test_font()
+        for f in mut fonts {
+            let s = Shelf.new(0x12_3456)
+            let wire = std.bytes.Bytes.new()
+            let source = std.bytes.of_str(r"\begin{bmatrix} 1 & 2 \\ 3 & 4 \end{bmatrix}")
+            let p = s.show(mut f, source, HERE, mut wire)
+            let t = vt.Terminal.new(12, 40)
+            t.feed(wire)
+            assert t.kitty_image_count() == 1
+
+            // Through the grid and its encoder, as a program with a screen would draw it.
+            let g = terminal.new_grid(40, 12)
+            let e = terminal.new_encoder(false)
+            let draw = std.bytes.Bytes.new()
+            for r in 0..p.rows() { for c in 0..p.cols { terminal.put_grapheme(mut g, 5 + c.to_u64(), 3 + r.to_u64(), cell_text(r, c), terminal.style_fg(terminal.hex_color(p.id))) } }
+            let _ = terminal.diff(mut g, mut e, mut draw)
+            t.feed(draw)
+            let runs = vt.kitty_scan_viewport_placeholders(t)
+            let cells: u32 = 0
+            for run in runs {
+                assert run.image_id == p.id && run.col == 5 + run.src_col.to_u64() && run.row == 3 + run.src_row.to_u64()
+                cells += run.width_cols * run.height_rows
+            }
+            assert cells == p.cols * p.rows()
+
+            // The second time nothing is sent, and at the end nothing is left.
+            let sent = wire.len()
+            assert s.show(mut f, source, HERE, mut wire).id == p.id && wire.len() == sent
+            wire.clear()
+            s.clear(mut wire)
+            t.feed(wire)
+            assert t.kitty_image_count() == 0 && s.held() == 0
+        }
+    }
+}
+
+test "pictures out of sight are dropped when there are too many, and those in sight never" {
+    provide { std.sys.Host } {
+        let fonts = test_font()
+        for f in mut fonts {
+            let s = Shelf.new(5)
+            s.keep = 100_000
+            let wire = std.bytes.Bytes.new()
+            for i in 0..40u64 {
+                let _ = s.show(mut f, std.bytes.of_str("x_{$i}"), HERE, mut wire)
+                let first = s.show(mut f, b"y", HERE, mut wire)
+                assert first.id == 6
+                s.sweep(mut wire)
+                assert s.held() <= 100_000
+            }
+        }
+    }
+}
+
+test "what is not a font is refused" {
+    assert (try Font.open([])).err() == .Some(FontError.NotAFont)
+    assert (try Font.open(std.bytes.of_str("OTTO and then nothing at all"))).is_err()
+}
+
+test "a long page of dollars that never close is read quickly" {
+    for piece in ["$$ ", "$$a ", "$$$$a ", "`", "\\$$", "``` ", "a$$$$", "$$x\n", "`a``", "$$a `", "$$$$`$$$$`", "$$a ``b` "] {
+        let s: str = ""
+        for _ in 0..40_000u64 { s.push(piece) }
+        let at: u64 = 0
+        let start = std.perf.now_ns()
+        while find_math(std.bytes.of_str(s), at) is .Some(m) { at = m.end; if std.perf.now_ns() - start > 2_000_000_000 { break } }
+        let took = (std.perf.now_ns() - start) / 1_000_000
+        assert took < 1000
+    }
+}
+
+test "lines piled on each other do not take long to paint" {
+    provide { std.sys.Host } {
+        let fonts = test_font()
+        for f in mut fonts {
+            let s: str = "\\begin{array}{"
+            for _ in 0..8000u64 { s.push("|") }
+            s.push("c}")
+            for _ in 0..250u64 { s.push("x\\\\") }
+            s.push("\\end{array}")
+            let start = std.perf.now_ns()
+            let x = typeset(mut f, std.bytes.of_str(s), true)
+            let _ = x.paint(mut f, x.place_alone(26.0, HERE.cell), Inks { text: 0, faint: 0 })
+            // It took 660 ms before there was a limit, and takes about 10 now.
+            assert std.perf.now_ns() - start < 300_000_000
+        }
+    }
+}
+
+/// The formula without the places, to compare two ways to write it.
+fn same_look(m: Macros, a: str, b: str) -> bool {
+    let x = parse_with(m, std.bytes.of_str(a), true)
+    let y = parse(std.bytes.of_str(b), true)
+    if x.notes.len() != 0 || y.notes.len() != 0 || x.nodes.len() != y.nodes.len() { return false }
+    for i in 1..x.nodes.len() {
+        let (p, q) = (x.nodes[i], y.nodes[i])
+        if p.kind != q.kind || p.a != q.a || p.b != q.b || p.class != q.class || p.n != q.n { return false }
+    }
+    true
+}
+
+test "a writer's own commands stand for what they were made from" {
+    let none = Macros {}
+    assert same_look(none, r"\newcommand{\R}{\mathbb{R}} x \in \R^n", r"x \in \mathbb{R}^n")
+    assert same_look(none, r"\newcommand\pair[2]{\langle #1, #2 \rangle}\pair{a}{b+c}", r"\langle a, b+c \rangle")
+    assert same_look(none, r"\newcommand{\p}[2][x]{#1^{#2}} \p{2} + \p[y]3", r"x^{2} + y^{3}")
+    assert same_look(none, r"\def\half#1{\frac{#1}{2}} \half n", r"\frac{n}{2}")
+    assert same_look(none, r"\DeclareMathOperator{\Span}{span} \Span S", r"\operatorname{span} S")
+    assert same_look(none, r"\newcommand{\bm}{\begin{bmatrix}}\newcommand{\eb}{\end{bmatrix}} \bm 1 & 2 \eb", r"\begin{bmatrix} 1 & 2 \end{bmatrix}")
+    assert same_look(none, r"\let\old\phi \let\phi\varphi \let\varphi\old \phi\varphi", r"\varphi\phi")
+    assert same_look(none, r"\renewcommand{\vec}[1]{\mathbf{#1}} \vec{v}", r"\mathbf{v}")
+    assert same_look(none, r"\newcommand{\l}{\lVert} \l x", r"\lVert x")
+    assert same_look(none, r"\newcommand{\w}[1]{\begin{matrix} x \\#1 \end{matrix}} \w{ab}", r"\begin{matrix} x \\ab \end{matrix}")
+    assert parse(std.bytes.of_str(r"\text{a \\ b}"), true).notes[0].text.contains("new row")
+    let page = Macros.read_page(std.bytes.of_str("Text $$\\newcommand{\\Q}{\\mathbb{Q}}$$ and `$$\\newcommand{\\no}{n}$$` and $$\\Q$$."))
+    assert page.len() == 1
+    assert same_look(page, r"\Q", r"\mathbb{Q}")
+}
+
+test "a command that uses itself comes to an end" {
+    for one in [r"\def\a{\a}\a", r"\def\a{\a\a}\a", r"\def\a{\b}\def\b{\a}\a", r"\def\a#1{\a{#1#1}}\a{xx}"] {
+        let t = parse_with(Macros {}, std.bytes.of_str(one), true)
+        assert t.notes.len() > 0
+        for n in t.notes { assert n.end.to_u64() <= one.len() && n.at <= n.end }
+    }
+}
+
+test "what a command made leads back to where it was used" {
+    let s = r"\newcommand{\half}[1]{\frac{#1}{2}} x + \half{abc}"
+    let t = parse_with(Macros {}, std.bytes.of_str(s), true)
+    let b = s.find("abc") ?? 0
+    let n = t.nodes[t.at_source(b + 1)]
+    assert n.at.to_u64() == b + 1 && n.end.to_u64() == b + 2
+    let bad = r"\newcommand{\oops}{\nope} x + \oops"
+    let u = parse_with(Macros {}, std.bytes.of_str(bad), true)
+    assert u.notes.len() == 1 && u.notes[0].at.to_u64() == bad.len() - 5 && u.notes[0].end.to_u64() == bad.len()
+}
+
+test "a font in a collection is found" {
+    provide { std.sys.Host } {
+        let fonts = test_font()
+        for f in mut fonts {
+            let all = std.bytes.Bytes.new()
+            all.push_bytes(b"ttcf\x00\x01\x00\x00\x00\x00\x00\x01\x00\x00\x00\x10")
+            let n = u16_at(f.data, 4)
+            all.push_bytes(f.data.view_of()[..12])
+            for i in 0..n {
+                let r = 12 + i * 16
+                all.push_bytes(f.data.view_of()[r..r + 8])
+                all.push_u32_be((u32_at(f.data, r + 8) + 16).to_u32())
+                all.push_u32_be(u32_at(f.data, r + 12).to_u32())
+            }
+            all.push_bytes(f.data.view_of()[12 + n * 16..])
+            let g = Font.open(all.into_vec())?
+            let a = typeset(mut f, b"\\frac{x}{2}", true)
+            let b = typeset(mut g, b"\\frac{x}{2}", true)
+            assert a.w == b.w && a.h == b.h && a.marks.len() == b.marks.len()
+        }
+    }
+}
+
+test "a long formula is broken to fit" {
+    provide { std.sys.Host } {
+        let fonts = test_font()
+        for f in mut fonts {
+            let long = r"(a+b)^4 = (a+b)(a+b)^3 = a^4 + 4a^3b + 6a^2b^2 + 4ab^3 + b^4 \ge 0 \qquad |x + y| \le |x| + |y| \text{ for all } x, y \in \mathbb{R}"
+            let whole = typeset(mut f, std.bytes.of_str(long), true)
+            for room in [12.0f32, 16.0, 20.0, 30.0] {
+                let x = typeset_with(mut f, Macros {}, std.bytes.of_str(long), true, room)
+                assert x.w <= room && x.h + x.d > whole.h + whole.d
+                assert x.marks.len() == whole.marks.len()
+            }
+            // Inline, each part is a formula of its own, and none is lost.
+            let rest: [u8] = std.bytes.of_str(long)
+            let parts: u64 = 0
+            while break_before(mut f, Macros {}, rest, 10.0) is .Some(n) {
+                assert n > 0 && n < rest.len()
+                let part = typeset(mut f, rest[..n], false)
+                assert part.w <= 10.01 && part.tree.notes.len() == 0
+                rest = rest[n..]
+                parts += 1
+            }
+            assert parts >= 3
+        }
+    }
+}
+
+test "a click on the picture finds its place in the source" {
+    provide { std.sys.Host } {
+        let fonts = test_font()
+        for f in mut fonts {
+            let source = std.bytes.of_str(r"\frac{a}{b+c} = \begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix} x_1^2")
+            let s = Shelf.new(1)
+            let ask = HERE
+            ask.display = true
+            let x = s.study(mut f, source, ask)
+            let seen: u64 = 0
+            for i in 1..x.formula.tree.nodes.len() {
+                if x.formula.tree.nodes[i].kind != .Char { continue }
+                let r = x.formula.region(i.to_u32(), x.place)
+                assert x.formula.under(x.place, r.x + r.w / 2.0, r.y + r.h / 2.0).to_u64() == i
+                seen += 1
+            }
+            assert seen == 12
+        }
+    }
+}
+
+test "commands can be completed" {
+    let c = commands("var")
+    assert c.contains("varphi") && c.contains("varepsilon") && !c.contains("vdots")
+    assert commands("begi") == ["begin"] && commands("").len() > 700
+}
+
+test "the homework pages are read without complaint" {
+    provide { std.sys.Host } {
+        let fonts = test_font()
+        for f in mut fonts {
+            let count: u64 = 0
+            for name in ["homework", "logic", "sets", "discrete", "matrices", "calculus"] {
+                let page = std.sys.Fs.read("pages/$name.md")?
+                let m = Macros.read_page(page)
+                let at: u64 = 0
+                while find_math(page, at) is .Some(x) {
+                    let made = typeset_with(mut f, m, page.view_of()[x.from..x.to], x.display, 0.0)
+                    assert made.tree.notes.len() == 0
+                    count += 1
+                    at = x.end
+                }
+            }
+            assert count > 220
+        }
+    }
+}
+
+test "every command an editor may offer can be read" {
+    let bad: Vec<str> = []
+    for c in commands("") {
+        let t = read_tree("x \\$c {a} {b}")
+        if t.notes.len() > 0 && t.notes[0].text.starts_with("There is no command") { bad.push(c.clone()) }
+    }
+    assert bad == []
+}

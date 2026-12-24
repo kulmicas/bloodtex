@@ -1,0 +1,119 @@
+/// Feeds the library random and broken formulas and fonts. A trap ends the program, which is the test.
+namespace demo
+
+const PIECES: [str; 130] = [
+    "{", "}", "{", "}", "[", "]", "(", ")", "|", "^", "_", "&", "\\\\", "'", " ", "x", "1", "+", "=", "-", ",", ".", ":", "$$", "%", "#", "~", "\\", "\\{", "\\}", "\\|"
+    "\\frac", "\\sqrt", "\\left", "\\right", "\\middle", "\\left(", "\\right)", "\\left.", "\\begin{bmatrix}", "\\end{bmatrix}", "\\begin{array}{c|c}", "\\end{array}", "\\begin{aligned}", "\\end{aligned}", "\\begin{cases}", "\\end{cases}"
+    "\\begin{", "\\end{", "\\begin{nope}", "\\hline", "\\\\[9999em]", "\\\\[-9em]", "\\text{", "\\text{a $$x", "\\mathbf", "\\mathbb{", "\\bf", "\\sum", "\\int", "\\lim", "\\limits", "\\nolimits", "\\hat", "\\widehat", "\\overline", "\\underbrace", "\\overbrace"
+    "\\xrightarrow", "\\xrightarrow[", "\\big", "\\Bigg", "\\not", "\\operatorname", "\\operatorname*{", "\\binom", "\\over", "\\choose", "\\tag{", "\\boxed", "\\phantom", "\\cancel", "\\color{red}", "\\textcolor{#1", "\\substack{", "\\overset", "\\stackrel", "\\displaystyle"
+    "\\scriptscriptstyle", "\\kern99999em", "\\hspace{-99em}", "\\hspace{1e99cm}", "\\pmod", "\\alpha", "\\zzz", "é", "漢", "\u{1D465}"
+    "\\newcommand{\\a}[1]{", "\\newcommand{\\b}[2][x]{#1#2", "\\def\\c#1#2{", "\\let\\d\\c", "\\a", "\\b[", "\\c", "\\d", "#1", "#2", "\\DeclareMathOperator{\\e}{", "\\e", "\\genfrac{(}{]}{0pt}{2}", "\\cline{2-", "\\cfrac", "\\smash", "\\rlap{", "\\raisebox{1em}{", "\\Set{", "\\braket{", "\\quad", "\\colorbox{red}{", "\\text{\\'e", "\\vdots", "\\begin{alignat}{2}", "\\begin{subarray}{c}", "\\atop", "\\brace", "\\sout", "\\utilde", "\\left\\{", "\\big{"
+]
+
+fn fuzz(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, tex.FontError, std.Malformed } {
+    let fonts = args[1] == "fonts"
+    let corpus: Vec<str> = []
+    for l in std.sys.Fs.read_text(args[2])?.lines() { if l.len() > 0 && !l.starts_with("#") { corpus.push(l.clone()) } }
+    let first = (try std.num.parse_u64(args[3])).ok() ?? 0
+    let count = (try std.num.parse_u64(args[4])).ok() ?? 1000
+    let whole = if args.len() > 5 { std.sys.Fs.read(args[5])? } else { font_bytes()? }
+    let f = tex.Font.open(whole.clone())?
+    let slowest: u64 = 0
+    let slow = ""
+    let opened: u64 = 0
+    let start = std.perf.now_ns()
+    for seed in first..first + count {
+        if seed % 5000 == 0 { std.sys.Stdio.eprintln("seed $seed") }
+        let r = std.rand.seeded(seed * 7919 + 13)
+        if fonts {
+            let broken = break_font(whole, mut r)
+            let a = std.perf.now_ns()
+            let g = tex.Font.open(move broken) catch { _ => { continue } }
+            opened += 1
+            for _ in 0..4u64 { let _ = try_one(mut g, std.bytes.of_str(corpus[r.below(corpus.len())]), mut r) }
+            let took = std.perf.now_ns() - a
+            if took > slowest { slowest = took; slow = "font of seed $seed" }
+        } else {
+            let source = soup(corpus, mut r)
+            let a = std.perf.now_ns()
+            let (set, pixels) = try_one(mut f, source, mut r)
+            let took = std.perf.now_ns() - a
+            if took > slowest { slowest = took; slow = "seed $seed, ${source.len()} bytes, $pixels pixels, typeset in ${set / 1000} us" }
+        }
+    }
+    std.sys.Stdio.eprintln("$count runs in ${(std.perf.now_ns() - start) / 1_000_000} ms${if fonts { ", $opened fonts opened" } else { "" }}; slowest ${slowest / 1000} us: $slow")
+    0
+}
+
+/// Gives the nanoseconds to typeset, with the size of the picture.
+fn try_one(mut f: tex.Font, source: [u8], mut r: std.rand.Rng) -> (u64, u64) {
+    let start = std.perf.now_ns()
+    let macros = tex.Macros.read(source[..r.below(source.len() + 1)])
+    let room = if r.below(2) == 0 { r.range_f32(0.0, 30.0) } else { 0.0 }
+    let display = r.below(3) > 0
+    let x = tex.typeset_with(mut f, macros, source, display, room)
+    let took = std.perf.now_ns() - start
+    for n in x.tree.notes { if n.at > n.end || n.end.to_u64() > source.len() || n.text.len() == 0 { let _ = dbg("note ${n.at}..${n.end} of ${source.len()}: ${n.text}"); let _ = dbg(std.text.from_utf8_lossy(source)) }; assert n.at <= n.end && n.end.to_u64() <= source.len() && n.text.len() > 0 }
+    for i in 1..x.tree.nodes.len() {
+        let n = x.tree.nodes[i]
+        if n.at > n.end || n.end.to_u64() > source.len() { let _ = dbg("node $i ${n.at}..${n.end}"); let _ = dbg(std.text.from_utf8_lossy(source)); assert false }
+        assert n.up.to_u64() < x.tree.nodes.len()
+    }
+    let at: u64 = 0
+    while tex.find_math(source, at) is .Some(m) { assert m.at >= at && m.at < m.from && m.from <= m.to && m.to < m.end && m.end <= source.len(); at = m.end }
+    let _ = x.tree.at_source(r.below(source.len() + 2))
+    let _ = x.tree.slots()
+    assert x.w == x.w && x.h == x.h && x.d == x.d
+    let em = r.range_f32(4.0, 60.0)
+    let cell = tex.Cell { w: r.below(40).to_u32(), h: r.below(80).to_u32(), base: r.below(90).to_u32() }
+    let at = if r.below(2) == 0 { x.place(em, cell, 0.8, 0.5) } else { x.place_alone(em, cell) }
+    assert at.cols >= 1 && at.cols <= tex.MAX_CELLS && at.rows() <= tex.MAX_CELLS
+    let p = x.paint(mut f, at, tex.Inks { text: 0, faint: 1 })
+    let node = x.under(at, r.range_f32(-10.0, 400.0), r.range_f32(-10.0, 200.0))
+    assert node.to_u64() < x.tree.nodes.len()
+    let _ = x.region(node, at)
+    if tex.break_before(mut f, macros, source, room) is .Some(n) { assert n > 0 && n <= source.len() }
+    assert p.data.len() == p.w.to_u64() * p.h.to_u64() * 4 && p.w.to_u64() * p.h.to_u64() <= tex.MAX_PIXELS
+    (took, p.data.len() / 4)
+}
+
+/// A made-up formula: pieces in any order, or a real one with something done to it.
+fn soup(corpus: Vec<str>, mut r: std.rand.Rng) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let kind = r.below(8)
+    if kind < 3 {
+        for _ in 0..r.below(if kind == 0 { 200 } else { 24 }) { push_all(mut out, std.bytes.of_str(PIECES[r.below(PIECES.len())])) }
+    } else if kind == 3 {
+        // One or two pieces over and over, for depth.
+        let a = r.below(PIECES.len())
+        let b = r.below(PIECES.len())
+        for _ in 0..r.below(3000) { push_all(mut out, std.bytes.of_str(PIECES[a])); push_all(mut out, std.bytes.of_str(PIECES[b])) }
+    } else if kind == 4 { for _ in 0..r.below(200) { out.push(r.next().to_u8()) } } else {
+        // As it is while it is typed, or with bytes changed, or two run together.
+        let a = std.bytes.of_str(corpus[r.below(corpus.len())])
+        push_all(mut out, a.view_of()[..r.below(a.len() + 1)])
+        if kind == 6 { for _ in 0..1 + r.below(4) { if out.len() > 0 { let i = r.below(out.len()); out[i] = if r.below(2) == 0 { r.next().to_u8() } else { b"{}\\^_&$$[]"[r.below(9)] } } } }
+        if kind == 7 { let b = std.bytes.of_str(corpus[r.below(corpus.len())]); push_all(mut out, b.view_of()[r.below(b.len() + 1)..]) }
+    }
+    out
+}
+
+fn push_all(mut out: Vec<u8>, b: [u8]) { for x in b { out.push(x) } }
+
+/// A font with a few bytes changed, more often where its tables begin, or cut off.
+fn break_font(whole: Vec<u8>, mut r: std.rand.Rng) -> Vec<u8> {
+    let d = whole.clone()
+    if r.below(6) == 0 { d.truncate(r.below(d.len())); return d }
+    let tables = std.num.max(d[5].to_u64(), 1)
+    for _ in 0..1 + r.below(40) {
+        let at: u64 = 0
+        if r.below(20) == 0 { at = r.below(400) } else {
+            // Somewhere near the start of one of the tables.
+            let e = 12 + r.below(tables) * 16
+            let from = (d[e + 8].to_u64() << 24) + (d[e + 9].to_u64() << 16) + (d[e + 10].to_u64() << 8) + d[e + 11].to_u64()
+            at = from + r.below(1 << (4 + r.below(16)))
+        }
+        if at < d.len() { d[at] = match r.below(4) { 0 => 0, 1 => 0xFF, 2 => 0x7F, _ => r.next().to_u8() } }
+    }
+    d
+}

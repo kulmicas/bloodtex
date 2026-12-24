@@ -1,0 +1,325 @@
+/// The commands a writer makes: `\newcommand`, `\def`, `\let` and `\DeclareMathOperator`.
+///
+/// They are put in place before the formula is read, on the text itself, so half of a matrix or a
+/// bracket is as good as a whole one. Every byte remembers the source it came from, so notes and
+/// nodes still point at what was typed.
+namespace tex
+
+@derive(Eq)
+struct Macro {
+    name: str
+    args: u32
+    first: Option<str>
+    body: str
+    /// The body is a command of LaTeX's own, kept by `\let` even if that is changed later.
+    done: bool = false
+}
+
+fn Macro.copied(m: Macro) -> Macro { Macro { name: m.name.clone(), args: m.args, first: m.first.clone(), body: m.body.clone(), done: m.done } }
+
+/// Commands made by the writer. Later ones replace earlier ones of the same name.
+pub struct Macros { list: Vec<Macro> = [] }
+
+/// Text on its way to the parser. Byte `i` stands for the source from `lo[i]` to `hi[i]`.
+struct Piece { bytes: Vec<u8> = [], lo: Vec<u32> = [], hi: Vec<u32> = [] }
+
+/// Macros in macros go this deep, which is where one that uses itself stops.
+const MAX_NEST: u64 = 24
+/// Bytes written in all while commands are put in place, so that few cannot make much work.
+const MAX_WRITTEN: u64 = 200_000
+const MAX_MACROS: u64 = 256
+/// Definitions that are not finished, after which the rest of a text is not looked at.
+const MAX_BROKEN: u64 = 16
+
+/// Whether `text` may define a command. Formulas without any skip all of this.
+fn defines(text: [u8]) -> bool {
+    for i in 0..text.len() {
+        if text[i] == '\\' && i + 4 < text.len() && (text[i + 1] is 'n' | 'r' | 'p' | 'd' | 'g' | 'D' | 'l') && making(text, i) != 0 { return true }
+    }
+    false
+}
+
+/// The length of the defining command at `i`, or 0.
+fn making(text: [u8], i: u64) -> u64 {
+    for w in MAKERS {
+        let to = i + w.len()
+        if to <= text.len() && text[i..to] == std.bytes.of_str(w).view_of() && (to == text.len() || !is_letter(text[to])) { return w.len() }
+    }
+    0
+}
+
+const MAKERS: [str; 7] = ["\\let", "\\newcommand", "\\renewcommand", "\\providecommand", "\\def", "\\gdef", "\\DeclareMathOperator"]
+
+/// The commands defined in a text of LaTeX, in or out of dollars. Everything else in it is passed over.
+pub fn Macros.read(text: [u8]) -> Macros {
+    let m = Macros {}
+    if defines(text) {
+        let i: u64 = 0
+        let broken: u64 = 0
+        while i < text.len() && broken < MAX_BROKEN {
+            if text[i] == '\\' && making(text, i) != 0 {
+                let to = m.define(text, i)
+                if to == i { broken += 1 }
+                i = std.num.max(to, i + 1)
+            }
+            else { i += if text[i] == '\\' { 2 } else { 1 } }
+        }
+    }
+    m
+}
+
+/// The commands defined in the math of a Markdown text, for all of its formulas.
+pub fn Macros.read_page(text: [u8]) -> Macros {
+    let m = Macros {}
+    if !defines(text) { return m }
+    let at: u64 = 0
+    while find_math(text, at) is .Some(x) {
+        let inside = text[x.from..x.to]
+        if defines(inside) { for one in Macros.read(inside).list { m.add(one.copied()) } }
+        at = x.end
+    }
+    m
+}
+
+fn Macros.same(a: Macros, b: Macros) -> bool {
+    if a.list.len() != b.list.len() { return false }
+    for i in 0..a.list.len() { if a.list[i] != b.list[i] { return false } }
+    true
+}
+
+pub fn Macros.len(m: Macros) -> u64 { m.list.len() }
+
+fn Macros.add(mut m: Macros, move x: Macro) {
+    for i in 0..m.list.len() { if m.list[i].name == x.name { m.list[i] = move x; return } }
+    if m.list.len() < MAX_MACROS { m.list.push(move x) }
+}
+
+fn Macros.find(m: Macros, name: [u8]) -> Option<u64> {
+    for i in 0..m.list.len() { if std.bytes.of_str(m.list[i].name).view_of() == name { return .Some(i) } }
+    .None
+}
+
+fn blanks(s: [u8], at: u64) -> u64 {
+    let i = at
+    while i < s.len() && blank(s[i]) { i += 1 }
+    i
+}
+
+/// The end of the `{...}` at `at`, past its last brace, or `at` if it is not closed.
+fn past_group(s: [u8], at: u64) -> u64 {
+    let deep: u64 = 0
+    let i = at
+    while i < s.len() {
+        let c = s[i]
+        if c == '\\' { i += 2; continue }
+        if c == '{' { deep += 1 }
+        if c == '}' { deep -= std.num.min(deep, 1); if deep == 0 { return i + 1 } }
+        i += 1
+    }
+    at
+}
+
+/// The end of the `[...]` at `at`, or `at` if it is not closed.
+fn past_option(s: [u8], at: u64) -> u64 {
+    let i = at + 1
+    while i < s.len() {
+        if s[i] == ']' { return i + 1 }
+        if s[i] == '{' { let to = past_group(s, i); if to == i { return at }; i = to; continue }
+        i += if s[i] == '\\' { 2 } else { 1 }
+    }
+    at
+}
+
+/// Reads the definition at `at`, and gives its end, or `at` if it is not all there.
+fn Macros.define(mut m: Macros, s: [u8], at: u64) -> u64 {
+    let long = making(s, at)
+    let i = at + long
+    let word = std.text.from_utf8_lossy(s[at..i])
+    let operator = word == "\\DeclareMathOperator"
+    let def = word.ends_with("def")
+    let star = i < s.len() && s[i] == '*'
+    if star { i += 1 }
+    i = blanks(s, i)
+    let braced = i < s.len() && s[i] == '{'
+    if braced { i = blanks(s, i + 1) }
+    if i >= s.len() || s[i] != '\\' { return at }
+    let from = i + 1
+    i = command_end(s, i, s.len())
+    let name = word_at(s, from, i)
+    if name.is_empty() { return at }
+    i = blanks(s, i)
+    if braced { if i >= s.len() || s[i] != '}' { return at }; i = blanks(s, i + 1) }
+    if word == "\\let" {
+        // `\let\old\phi`
+        if i < s.len() && s[i] == '=' { i = blanks(s, i + 1) }
+        if i >= s.len() { return at }
+        let to = if s[i] == '\\' { command_end(s, i, s.len()) } else { std.num.min(i + utf8_len(s[i]), s.len()) }
+        if s[i] == '\\' && m.find(s[i + 1..to]) is .Some(k) {
+            let same = m.list[k].copied()
+            same.name = move name
+            m.add(move same)
+        } else { m.add(Macro { name: move name, args: 0, first: .None, body: std.text.from_utf8_lossy(s[i..to]), done: true }) }
+        return to
+    }
+    let args: u32 = 0
+    let first: Option<str> = .None
+    if def {
+        // `\def\pair#1#2{...}`
+        while i + 1 < s.len() && s[i] == '#' && s[i + 1] >= '1' && s[i + 1] <= '9' { args += 1; i = blanks(s, i + 2) }
+    } else if !operator && i < s.len() && s[i] == '[' {
+        let to = past_option(s, i)
+        if to == i { return at }
+        args = std.num.min((std.num.parse_u64(std.text.from_utf8_lossy(s[i + 1..to - 1]).trim()) ?? 0), 9).to_u32()
+        i = blanks(s, to)
+        if i < s.len() && s[i] == '[' {
+            let to = past_option(s, i)
+            if to == i { return at }
+            first = .Some(std.text.from_utf8_lossy(s[i + 1..to - 1]))
+            i = blanks(s, to)
+        }
+    }
+    if i >= s.len() || s[i] != '{' { return at }
+    let to = past_group(s, i)
+    if to == i { return at }
+    let body = std.text.from_utf8_lossy(s[i + 1..to - 1])
+    if operator { body = "\\operatorname${if star { "*" } else { "" }}{$body}" }
+    m.add(Macro { name: move name, args, first: move first, body: move body })
+    to
+}
+
+fn Piece.add(mut p: Piece, b: u8, lo: u32, hi: u32) {
+    p.bytes.push(b)
+    p.lo.push(lo)
+    p.hi.push(hi)
+}
+
+/// Keeps a command at the end apart from a letter that comes next: `\lVert` and `x` is not `\lVertx`.
+fn Piece.part(mut p: Piece, next: u8, lo: u32) { if is_letter(next) && ends_in_command(p.bytes) { p.add(' ', lo, lo) } }
+
+fn Piece.take(mut p: Piece, q: Piece, from: u64, to: u64) {
+    if from < to { p.part(q.bytes[from], q.lo[from]) }
+    for i in from..to { p.add(q.bytes[i], q.lo[i], q.hi[i]) }
+}
+
+/// What a formula turns into once its commands are put in place, and what went wrong.
+fn Macros.expand(m: Macros, source: [u8], mut notes: Vec<Note>) -> Piece {
+    let own = Macros {}
+    for x in m.list { own.list.push(x.copied()) }
+    let from = Piece { bytes: source.to_vec() }
+    for i in 0..source.len() { from.lo.push(i.to_u32()); from.hi.push(i.to_u32() + 1) }
+    let out = Piece {}
+    let written: u64 = 0
+    own.put(from, 0, mut out, mut written, mut notes)
+    out
+}
+
+fn Macros.put(mut m: Macros, p: Piece, nest: u64, mut out: Piece, mut written: u64, mut notes: Vec<Note>) {
+    let s: [u8] = p.bytes
+    let i: u64 = 0
+    while i < s.len() && out.bytes.len() < MAX_SOURCE {
+        if s[i] == '%' { while i < s.len() && s[i] != '\n' { i += 1 }; continue }
+        if s[i] != '\\' { out.take(p, i, i + 1); i += 1; continue }
+        if making(s, i) != 0 {
+            let to = m.define(s, i)
+            if to != i { i = to; continue }
+            if nest == 0 && notes.is_empty() { notes.push(Note { at: p.lo[i], end: p.hi[s.len() - 1], text: "This definition is not finished. It goes \\newcommand{\\name}{what it stands for}.", unfinished: true }) }
+            return
+        }
+        let to = command_end(s, i, s.len())
+        let .Some(k) = m.find(s[i + 1..to]) else { out.take(p, i, to); i = to; continue }
+        let start = i
+        i = to
+        written += 1
+        if nest >= MAX_NEST || written > MAX_WRITTEN {
+            if notes.is_empty() { notes.push(Note { at: p.lo[start], end: p.hi[to - 1], text: "\\${m.list[k].name} stands for something with itself in it, so it never ends." }) }
+            return
+        }
+        // Its arguments, each with the source it came from.
+        let given: Vec<Piece> = []
+        let n = m.list[k].args.to_u64()
+        for a in 0..n {
+            let one = Piece {}
+            if a == 0 && m.list[k].first is .Some(usual) {
+                let j = blanks(s, i)
+                let end = if j < s.len() && s[j] == '[' { past_option(s, j) } else { j }
+                if end > j { one.take(p, j + 1, end - 1); i = end }
+                else { for b in std.bytes.of_str(usual) { one.add(b, p.lo[start], p.hi[to - 1]) } }
+                given.push(move one)
+                continue
+            }
+            let j = blanks(s, i)
+            if j < s.len() && s[j] == '{' {
+                let end = past_group(s, j)
+                // One that is not closed yet takes the rest.
+                if end > j { one.take(p, j + 1, end - 1); i = end } else { one.take(p, j + 1, s.len()); i = s.len() }
+            } else if j < s.len() && s[j] != '}' && s[j] != '&' {
+                let end = if s[j] == '\\' { command_end(s, j, s.len()) } else { std.num.min(j + utf8_len(s[j]), s.len()) }
+                one.take(p, j, end)
+                i = end
+            }
+            given.push(move one)
+        }
+        let lo = p.lo[start]
+        let hi = p.hi[i - 1]
+        let body = std.bytes.of_str(m.list[k].body)
+        let whole = Piece {}
+        let j: u64 = 0
+        while j < body.len() {
+            if whole.bytes.len() > MAX_SOURCE { break }
+            if body[j] == '#' && j + 1 < body.len() && body[j + 1] >= '1' && body[j + 1] <= '9' {
+                let a = (body[j + 1] - '1').to_u64()
+                if a < given.len() { whole.take(given[a], 0, given[a].bytes.len()) }
+                j += 2
+                if j < body.len() { whole.part(body[j], lo) }
+                continue
+            }
+            whole.add(body[j], lo, hi)
+            j += 1
+        }
+        written += whole.bytes.len()
+        if m.list[k].done { out.take(whole, 0, whole.bytes.len()) } else { m.put(whole, nest + 1, mut out, mut written, mut notes) }
+    }
+}
+
+fn ends_in_command(b: [u8]) -> bool {
+    let i = b.len()
+    while i > 0 && is_letter(b[i - 1]) { i -= 1 }
+    // `\\ab` is a new row and two letters.
+    let slashes: u64 = 0
+    while slashes < i && b[i - 1 - slashes] == '\\' { slashes += 1 }
+    i < b.len() && slashes % 2 == 1
+}
+
+/// Reads LaTeX math into a tree. It never fails: `notes` says what is wrong with the source.
+pub fn parse(source: [u8], display: bool) -> Tree { parse_with(Macros {}, source, display) }
+
+/// Reads a formula that may use the commands in `m` or make its own.
+pub fn parse_with(m: Macros, source: [u8], display: bool) -> Tree {
+    if m.list.is_empty() && !defines(source) { return parse_plain(source, display) }
+    let notes: Vec<Note> = []
+    let p = m.expand(source[..std.num.min(source.len(), MAX_SOURCE)], mut notes)
+    let t = parse_plain(p.bytes, display)
+    // Back to the places in what was typed.
+    let n = p.bytes.len()
+    let end = source.len().to_u32()
+    for i in 1..t.nodes.len() {
+        let (at, to) = p.home(t.nodes[i].at.to_u64(), t.nodes[i].end.to_u64(), n, end)
+        t.nodes[i].at = at
+        t.nodes[i].end = to
+    }
+    for i in 0..t.notes.len() {
+        let (at, to) = p.home(t.notes[i].at.to_u64(), t.notes[i].end.to_u64(), n, end)
+        t.notes[i].at = at
+        t.notes[i].end = to
+    }
+    for x in notes { t.notes.push(Note { at: x.at, end: x.end, text: x.text.clone(), unfinished: x.unfinished }) }
+    t
+}
+
+fn Piece.home(p: Piece, at: u64, to: u64, n: u64, end: u32) -> (u32, u32) {
+    if at >= n { return (end, end) }
+    let from = p.lo[at]
+    let last = if to > at { p.hi[std.num.min(to, n) - 1] } else { from }
+    // An argument used in the middle may come from before what is around it.
+    (std.num.min(from, last), std.num.max(from, last))
+}

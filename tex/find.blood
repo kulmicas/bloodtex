@@ -1,0 +1,86 @@
+/// Finds the math in a Markdown text.
+namespace tex
+
+/// Math from `at` to `end` in the text, dollars and all. The LaTeX is from `from` to `to`.
+@derive(Copy, Eq, Show)
+pub struct Found { pub at: u64, pub end: u64, pub from: u64, pub to: u64, pub display: bool }
+
+/// The next math at or after `at`, by the rules of Pandoc: `$` opens before what is not a space, and
+/// closes after what is not a space and before what is not a digit, so `$5 and $10` is money. Code and
+/// `\$` are passed over, also between two dollars, where Pandoc would take a dollar in code.
+/// Math ends at the latest with its paragraph. `at` must not be inside code.
+pub fn find_math(text: [u8], at: u64) -> Option<Found> {
+    let i = at
+    while i < text.len() {
+        let c = text[i]
+        if c == '\\' { i += 2; continue }
+        if c == '`' || c == '~' { i = past_code(text, i); continue }
+        if c != '$' { i += 1; continue }
+        let two = i + 1 < text.len() && text[i + 1] == '$'
+        let from = i + if two { 2 } else { 1 }
+        if close(text, from, two) is .Some(to) { return .Some(Found { at: i, end: to + if two { 2 } else { 1 }, from, to, display: two }) }
+        i = from
+    }
+    .None
+}
+
+/// Where the math that begins at `from` stops.
+fn close(text: [u8], from: u64, two: bool) -> Option<u64> {
+    if !two && (from >= text.len() || blank(text[from])) { return .None }
+    let i = from
+    while i < text.len() {
+        let c = text[i]
+        if c == '\\' { i += 2; continue }
+        if c == '\n' && ends_paragraph(text, i + 1) { return .None }
+        // A dollar in code closes nothing.
+        if c == '`' { i = past_code(text, i); continue }
+        if c == '$' {
+            if two { if i + 1 < text.len() && text[i + 1] == '$' { return .Some(i) } } else {
+                let digit = i + 1 < text.len() && text[i + 1] >= '0' && text[i + 1] <= '9'
+                if i > from && !blank(text[i - 1]) && !digit { return .Some(i) }
+                return .None
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+fn blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+/// Whether the line that begins at `i` is empty.
+fn ends_paragraph(text: [u8], at: u64) -> bool {
+    let i = at
+    while i < text.len() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r') { i += 1 }
+    i >= text.len() || text[i] == '\n'
+}
+
+/// The end of the code that begins with the marks at `i`, or of the marks if it is no code.
+fn past_code(text: [u8], i: u64) -> u64 {
+    let mark = text[i]
+    let n = run_of(text, i, mark)
+    let from = i + n
+    let start = i
+    while start > 0 && (text[start - 1] == ' ' || text[start - 1] == '\t') { start -= 1 }
+    let fence = n >= 3 && (start == 0 || text[start - 1] == '\n')
+    if mark == '~' && !fence { return from }
+    let k = from
+    while k < text.len() {
+        if text[k] == mark {
+            let m = run_of(text, k, mark)
+            if if fence { m >= n } else { m == n } { return k + m }
+            k += m
+            continue
+        }
+        if !fence && text[k] == '\n' && ends_paragraph(text, k + 1) { return from }
+        k += 1
+    }
+    // A fence that is never closed holds the rest of the text.
+    if fence { text.len() } else { from }
+}
+
+fn run_of(text: [u8], i: u64, c: u8) -> u64 {
+    let n: u64 = 0
+    while i + n < text.len() && text[i + n] == c { n += 1 }
+    n
+}

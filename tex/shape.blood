@@ -1,0 +1,536 @@
+/// Glyph shapes: PostScript (CFF) and TrueType outlines, read into one kind of path.
+/// Work is bounded by `MAX_SEGS` a glyph and `MAX_STEPS` drawing commands, whatever the font says.
+namespace tex
+
+/// A piece of an outline, in em, y up. A `Move` closes the contour before it.
+@derive(Copy)
+pub enum Seg {
+    Move { x: f32, y: f32 }
+    Line { x: f32, y: f32 }
+    Curve { x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32 }
+}
+
+/// Where a glyph's outline is in `Font.segs`, and the box its ink fills, in em.
+@derive(Copy)
+pub struct Shape { from: u64, to: u64, x0: f32 = 0.0, y0: f32 = 0.0, x1: f32 = 0.0, y1: f32 = 0.0 }
+
+const MAX_SEGS: u64 = 4096
+const MAX_STEPS: u64 = 20_000
+/// Shapes kept before the store is emptied: a page of homework uses a few thousand.
+const MAX_KEPT: u64 = 200_000
+/// Coordinates stay within this many font units, so a broken font cannot reach infinity.
+const FAR: f32 = 32_000.0
+
+/// Collects one glyph, in font units.
+struct Pen {
+    segs: Vec<Seg>
+    x: f32 = 0.0
+    y: f32 = 0.0
+    args: Vec<f32> = []
+    hints: u64 = 0
+    steps: u64 = 0
+    first: bool = true
+    done: bool = false
+}
+
+fn Pen.go(mut p: Pen, dx: f32, dy: f32) {
+    p.x = std.f32.clamp(p.x + dx, 0.0 - FAR, FAR)
+    p.y = std.f32.clamp(p.y + dy, 0.0 - FAR, FAR)
+}
+
+fn Pen.move_by(mut p: Pen, dx: f32, dy: f32) { p.go(dx, dy); p.segs.push(.Move { x: p.x, y: p.y }) }
+
+fn Pen.line_by(mut p: Pen, dx: f32, dy: f32) { p.go(dx, dy); p.segs.push(.Line { x: p.x, y: p.y }) }
+
+fn Pen.curve_by(mut p: Pen, a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) {
+    p.go(a, b)
+    let x1 = p.x
+    let y1 = p.y
+    p.go(c, d)
+    let x2 = p.x
+    let y2 = p.y
+    p.go(e, f)
+    p.segs.push(.Curve { x1, y1, x2, y2, x: p.x, y: p.y })
+}
+
+fn Pen.arg(p: Pen, i: u64) -> f32 { if i < p.args.len() { p.args[i] } else { 0.0 } }
+
+/// The outline of a glyph, read on first use.
+pub fn Font.shape(mut f: Font, g: u64) -> Shape {
+    if f.known.lookup(g) is .Some(s) { return s }
+    if f.segs.len() > MAX_KEPT { f.forget() }
+    let p = Pen { segs: [] }
+    if g < f.count {
+        match f.shapes {
+            .Cff { glyphs, .. } => {
+                let local = f.local_subs(g)
+                run(mut p, f.data, f.shapes, local, item(f.data, glyphs, g), 0)
+            }
+            .Glyf { .. } => { outline(mut p, f.data, f.shapes, g, 0) }
+        }
+    }
+    if f.weight != 0.0 { embolden(mut p.segs, f.weight * f.upem) }
+    let s = f.keep(p.segs)
+    f.known.insert(g, s)
+    s
+}
+
+fn Font.keep(mut f: Font, segs: Vec<Seg>) -> Shape {
+    let from = f.segs.len()
+    let k = 1.0 / f.upem
+    let s = Shape { from, to: from + segs.len(), x0: 1.0e9, y0: 1.0e9, x1: -1.0e9, y1: -1.0e9 }
+    for g in segs {
+        match g {
+            .Move { x, y } => { s.cover(x * k, y * k); f.segs.push(.Move { x: x * k, y: y * k }) }
+            .Line { x, y } => { s.cover(x * k, y * k); f.segs.push(.Line { x: x * k, y: y * k }) }
+            .Curve { x1, y1, x2, y2, x, y } => {
+                // Fonts put points at the extremes of a curve, so its ends bound it closely.
+                s.cover(x * k, y * k)
+                f.segs.push(.Curve { x1: x1 * k, y1: y1 * k, x2: x2 * k, y2: y2 * k, x: x * k, y: y * k })
+            }
+        }
+    }
+    if segs.is_empty() { Shape { from, to: from } } else { s }
+}
+
+fn Shape.cover(mut s: Shape, x: f32, y: f32) {
+    s.x0 = std.f32.min(s.x0, x)
+    s.x1 = std.f32.max(s.x1, x)
+    s.y0 = std.f32.min(s.y0, y)
+    s.y1 = std.f32.max(s.y1, y)
+}
+
+/// Drops every shape read so far.
+pub fn Font.forget(mut f: Font) { f.segs.clear(); f.known = Map.new() }
+
+/// Makes every stem `em` wider, to match a bold terminal font.
+pub fn Font.set_weight(mut f: Font, em: f32) {
+    let w = std.f32.clamp(em, 0.0, 0.1)
+    if w != f.weight { f.weight = w; f.forget() }
+}
+
+/// A point of an outline while its stems are widened.
+@derive(Copy)
+struct Dot { x: f32, y: f32 }
+
+/// Moves each point outward along the corner it makes, as FreeType does.
+fn embolden(mut segs: Vec<Seg>, by: f32) {
+    let at: u64 = 0
+    while at < segs.len() {
+        let end = at + 1
+        while end < segs.len() && !(segs[end] is .Move { .. }) { end += 1 }
+        widen(mut segs, at, end, by / 2.0)
+        at = end
+    }
+}
+
+fn widen(mut segs: Vec<Seg>, from: u64, to: u64, half: f32) {
+    let dots: Vec<Dot> = []
+    for i in from..to {
+        match segs[i] {
+            .Move { x, y } => dots.push(Dot { x, y })
+            .Line { x, y } => dots.push(Dot { x, y })
+            .Curve { x1, y1, x2, y2, x, y } => {
+                dots.push(Dot { x: x1, y: y1 })
+                dots.push(Dot { x: x2, y: y2 })
+                dots.push(Dot { x, y })
+            }
+        }
+    }
+    let n = dots.len()
+    let moved: Vec<Dot> = Vec.with_capacity(n)
+    for i in 0..n {
+        let p = dots[i]
+        // The nearest points before and after that are not on the same spot.
+        let a = i
+        let b = i
+        for _ in 0..4u64 { a = (a + n - 1) % n; if far(dots[a], p) { break } }
+        for _ in 0..4u64 { b = (b + 1) % n; if far(dots[b], p) { break } }
+        let u = unit(dots[a], p)
+        let v = unit(p, dots[b])
+        // PostScript contours run anticlockwise around ink, so outward is to the right.
+        let k = std.f32.max(1.0 + u.x * v.x + u.y * v.y, 0.25)
+        moved.push(Dot { x: p.x + half + half * (u.y + v.y) / k, y: p.y - half * (u.x + v.x) / k })
+    }
+    let j: u64 = 0
+    for i in from..to {
+        let d = moved[j]
+        match segs[i] {
+            .Move { .. } => { segs[i] = .Move { x: d.x, y: d.y }; j += 1 }
+            .Line { .. } => { segs[i] = .Line { x: d.x, y: d.y }; j += 1 }
+            .Curve { .. } => {
+                segs[i] = .Curve { x1: d.x, y1: d.y, x2: moved[j + 1].x, y2: moved[j + 1].y, x: moved[j + 2].x, y: moved[j + 2].y }
+                j += 3
+            }
+        }
+    }
+}
+
+fn far(a: Dot, b: Dot) -> bool { std.f32.abs(a.x - b.x) + std.f32.abs(a.y - b.y) > 0.5 }
+
+fn unit(a: Dot, b: Dot) -> Dot {
+    let x = b.x - a.x
+    let y = b.y - a.y
+    let n = std.f32.sqrt(x * x + y * y)
+    if n < 0.001 { Dot { x: 0.0, y: 0.0 } } else { Dot { x: x / n, y: y / n } }
+}
+
+// CFF
+
+/// An offset from the file as a place in it.
+fn place(d: [u8], base: u64, off: i64) -> u64 { if off <= 0 { d.len() } else { std.num.min(base + off.to_u64(), d.len()) } }
+
+/// Item `i` of a CFF INDEX.
+fn item(d: [u8], at: u64, i: u64) -> Span {
+    let n = u16_at(d, at)
+    if i >= n { return Span { from: 0, to: 0 } }
+    let size = u8_at(d, at + 2)
+    let base = at + 2 + (n + 1) * size
+    let from = std.num.min(base + offset(d, at + 3 + i * size, size), d.len())
+    let to = std.num.min(base + offset(d, at + 3 + (i + 1) * size, size), d.len())
+    Span { from, to: std.num.max(from, to) }
+}
+
+fn offset(d: [u8], at: u64, size: u64) -> u64 {
+    let x: u64 = 0
+    for i in 0..std.num.min(size, 4) { x = x << 8 | u8_at(d, at + i) }
+    x
+}
+
+/// The byte after a CFF INDEX.
+fn past(d: [u8], at: u64) -> u64 {
+    let n = u16_at(d, at)
+    if n == 0 { return at + 2 }
+    let size = u8_at(d, at + 2)
+    std.num.min(at + 2 + (n + 1) * size + offset(d, at + 3 + n * size, size), d.len())
+}
+
+/// The last two numbers given for `key` in a CFF DICT.
+fn dict(d: [u8], s: Span, key: u64) -> Option<(i64, i64)> {
+    let a: i64 = 0
+    let b: i64 = 0
+    let at = s.from
+    while at < s.to {
+        let c = u8_at(d, at)
+        at += 1
+        if c <= 21 {
+            let op = c
+            if c == 12 { op = 0xc00 | u8_at(d, at); at += 1 }
+            if op == key { return .Some((a, b)) }
+            a = 0
+            b = 0
+            continue
+        }
+        if c == 30 {
+            // A real number: nothing we look for is one.
+            while at < s.to && u8_at(d, at) & 15 != 15 && u8_at(d, at) >> 4 != 15 { at += 1 }
+            at += 1
+            continue
+        }
+        a = b
+        if c == 28 { b = i16_at(d, at).to_i64(); at += 2 }
+        else if c == 29 { b = u32_at(d, at).to_u32().to_i32().to_i64(); at += 4 }
+        else if c >= 32 && c <= 246 { b = c.to_i64() - 139 }
+        else if c >= 247 && c <= 250 { b = ((c - 247) * 256 + u8_at(d, at) + 108).to_i64(); at += 1 }
+        else if c >= 251 && c <= 254 { b = 0 - ((c - 251) * 256 + u8_at(d, at) + 108).to_i64(); at += 1 }
+    }
+    .None
+}
+
+fn cff_shapes(d: [u8], cff: u64) -> Option<Shapes> {
+    let names = cff + u8_at(d, cff + 2)
+    let tops = past(d, names)
+    let strings = past(d, tops)
+    let global = past(d, strings)
+    let top = item(d, tops, 0)
+    let .Some(chars) = dict(d, top, 17) else { return .None }
+    let glyphs = place(d, cff, chars.1)
+    if u16_at(d, glyphs) == 0 { return .None }
+    let fonts: u64 = if dict(d, top, 0xc24) is .Some(x) { place(d, cff, x.1) } else { 0 }
+    let select: u64 = if dict(d, top, 0xc25) is .Some(x) { place(d, cff, x.1) } else { 0 }
+    let local = private_subs(d, cff, top)
+    .Some(.Cff { glyphs, global, local, fonts, select })
+}
+
+/// The local subroutines of the font DICT at `s`, or 0.
+fn private_subs(d: [u8], cff: u64, s: Span) -> u64 {
+    let .Some(p) = dict(d, s, 18) else { return 0 }
+    let from = place(d, cff, p.1)
+    let size: u64 = if p.0 > 0 { p.0.to_u64() } else { 0 }
+    let to = std.num.min(from + std.num.min(size, d.len()), d.len())
+    if dict(d, Span { from, to }, 19) is .Some(x) { place(d, from, x.1) } else { 0 }
+}
+
+/// The local subroutines glyph `g` uses: a font may be made of several.
+fn Font.local_subs(f: Font, g: u64) -> u64 {
+    let d: [u8] = f.data
+    let .Cff { local, fonts, select, .. } = f.shapes else { return 0 }
+    if fonts == 0 || select == 0 { return local }
+    let which: u64 = 0
+    if u8_at(d, select) == 0 { which = u8_at(d, select + 1 + g) } else {
+        let lo: u64 = 0
+        let hi = u16_at(d, select + 1)
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2
+            if u16_at(d, select + 3 + mid * 3) <= g { lo = mid } else { hi = mid }
+        }
+        which = u8_at(d, select + 5 + lo * 3)
+    }
+    let cff: u64 = if table(d, pick_font(d), b"CFF ") is .Some(c) { c.from } else { 0 }
+    private_subs(d, cff, item(d, fonts, which))
+}
+
+/// Runs a Type 2 charstring.
+fn run(mut p: Pen, d: [u8], s: Shapes, local: u64, code: Span, depth: u64) {
+    if depth > 10 { return }
+    let at = code.from
+    while at < code.to && !p.done {
+        p.steps += 1
+        if p.steps > MAX_STEPS || p.segs.len() > MAX_SEGS { p.done = true; return }
+        let c = u8_at(d, at)
+        at += 1
+        if c >= 32 || c == 28 {
+            let x: f32 = 0.0
+            if c == 28 { x = i16_at(d, at); at += 2 }
+            else if c <= 246 { x = c.to_f32() - 139.0 }
+            else if c <= 250 { x = ((c - 247) * 256 + u8_at(d, at) + 108).to_f32(); at += 1 }
+            else if c <= 254 { x = 0.0 - ((c - 251) * 256 + u8_at(d, at) + 108).to_f32(); at += 1 }
+            else { x = u32_at(d, at).to_u32().to_i32().to_f32() / 65536.0; at += 4 }
+            if p.args.len() < 192 { p.args.push(x) }
+            continue
+        }
+        let n = p.args.len()
+        match c {
+            1 | 3 | 18 | 23 => { p.hints += n / 2; p.first = false; p.args.clear() }
+            19 | 20 => { p.hints += n / 2; p.first = false; p.args.clear(); at += (p.hints + 7) / 8 }
+            21 => { if n >= 2 { p.move_by(p.arg(n - 2), p.arg(n - 1)) }; p.args.clear() }
+            22 => { if n >= 1 { p.move_by(p.arg(n - 1), 0.0) }; p.args.clear() }
+            4 => { if n >= 1 { p.move_by(0.0, p.arg(n - 1)) }; p.args.clear() }
+            10 | 29 => {
+                if n == 0 { continue }
+                let subs: u64 = if c == 10 { local } else if s is .Cff { global, .. } { global } else { 0 }
+                let x = p.arg(n - 1)
+                p.args.truncate(n - 1)
+                if subs == 0 { continue }
+                let many = u16_at(d, subs)
+                let i = x.to_i64() + (if many < 1240 { 107 } else if many < 33900 { 1131 } else { 32768 })
+                if i >= 0 { run(mut p, d, s, local, item(d, subs, i.to_u64()), depth + 1) }
+            }
+            11 => return
+            14 => { p.done = true }
+            12 => { flex(mut p, u8_at(d, at)); at += 1; p.args.clear() }
+            _ => { draw(mut p, c); p.args.clear() }
+        }
+    }
+}
+
+/// The commands that draw lines and curves.
+fn draw(mut p: Pen, c: u64) {
+    let n = p.args.len()
+    let i: u64 = 0
+    match c {
+        5 => { while i + 2 <= n { p.line_by(p.arg(i), p.arg(i + 1)); i += 2 } }
+        6 | 7 => {
+            let flat = c == 6
+            while i < n {
+                if flat { p.line_by(p.arg(i), 0.0) } else { p.line_by(0.0, p.arg(i)) }
+                flat = !flat
+                i += 1
+            }
+        }
+        8 | 24 => {
+            while i + 6 <= n { p.curve_at(i); i += 6 }
+            if c == 24 && i + 2 <= n { p.line_by(p.arg(i), p.arg(i + 1)) }
+        }
+        25 => {
+            while i + 8 <= n { p.line_by(p.arg(i), p.arg(i + 1)); i += 2 }
+            if i + 6 <= n { p.curve_at(i) }
+        }
+        26 => {
+            let dx: f32 = 0.0
+            if n % 4 == 1 { dx = p.arg(0); i = 1 }
+            while i + 4 <= n {
+                p.curve_by(dx, p.arg(i), p.arg(i + 1), p.arg(i + 2), 0.0, p.arg(i + 3))
+                dx = 0.0
+                i += 4
+            }
+        }
+        27 => {
+            let dy: f32 = 0.0
+            if n % 4 == 1 { dy = p.arg(0); i = 1 }
+            while i + 4 <= n {
+                p.curve_by(p.arg(i), dy, p.arg(i + 1), p.arg(i + 2), p.arg(i + 3), 0.0)
+                dy = 0.0
+                i += 4
+            }
+        }
+        30 | 31 => {
+            let flat = c == 31
+            while i + 4 <= n {
+                let last = if n - i == 5 { p.arg(i + 4) } else { 0.0 }
+                if flat { p.curve_by(p.arg(i), 0.0, p.arg(i + 1), p.arg(i + 2), last, p.arg(i + 3)) }
+                else { p.curve_by(0.0, p.arg(i), p.arg(i + 1), p.arg(i + 2), p.arg(i + 3), last) }
+                flat = !flat
+                i += 4
+            }
+        }
+        _ => {}
+    }
+}
+
+fn Pen.curve_at(mut p: Pen, i: u64) {
+    p.curve_by(p.arg(i), p.arg(i + 1), p.arg(i + 2), p.arg(i + 3), p.arg(i + 4), p.arg(i + 5))
+}
+
+/// The four commands for two shallow curves in a row.
+fn flex(mut p: Pen, c: u64) {
+    match c {
+        35 => { p.curve_at(0); p.curve_at(6) }
+        34 => {
+            p.curve_by(p.arg(0), 0.0, p.arg(1), p.arg(2), p.arg(3), 0.0)
+            p.curve_by(p.arg(4), 0.0, p.arg(5), 0.0 - p.arg(2), p.arg(6), 0.0)
+        }
+        36 => {
+            let back = 0.0 - (p.arg(1) + p.arg(3) + p.arg(7))
+            p.curve_by(p.arg(0), p.arg(1), p.arg(2), p.arg(3), p.arg(4), 0.0)
+            p.curve_by(p.arg(5), 0.0, p.arg(6), p.arg(7), p.arg(8), back)
+        }
+        37 => {
+            let dx = p.arg(0) + p.arg(2) + p.arg(4) + p.arg(6) + p.arg(8)
+            let dy = p.arg(1) + p.arg(3) + p.arg(5) + p.arg(7) + p.arg(9)
+            let flat = std.f32.abs(dx) > std.f32.abs(dy)
+            p.curve_at(0)
+            p.curve_by(p.arg(6), p.arg(7), p.arg(8), p.arg(9), if flat { p.arg(10) } else { 0.0 - dx }, if flat { 0.0 - dy } else { p.arg(10) })
+        }
+        _ => {}
+    }
+}
+
+// TrueType
+
+fn outline(mut p: Pen, d: [u8], s: Shapes, g: u64, depth: u64) {
+    let .Glyf { loca, glyf, long } = s else { return }
+    if depth > 6 || p.segs.len() > MAX_SEGS { return }
+    let from: u64 = if long { u32_at(d, loca.from + g * 4) } else { u16_at(d, loca.from + g * 2) * 2 }
+    let to: u64 = if long { u32_at(d, loca.from + g * 4 + 4) } else { u16_at(d, loca.from + g * 2 + 2) * 2 }
+    if to <= from || glyf.from + from + 10 > glyf.to { return }
+    let at = glyf.from + from
+    let rings = i16_at(d, at)
+    if rings < 0.0 { parts(mut p, d, s, at + 10, depth) } else { simple(mut p, d, at + 10, rings.to_u64()) }
+}
+
+/// A glyph made of other glyphs, each moved and scaled.
+fn parts(mut p: Pen, d: [u8], s: Shapes, start: u64, depth: u64) {
+    let at = start
+    for _ in 0..32u64 {
+        let flags = u16_at(d, at)
+        let g = u16_at(d, at + 2)
+        at += 4
+        let dx: f32 = 0.0
+        let dy: f32 = 0.0
+        if flags & 1 != 0 { dx = i16_at(d, at); dy = i16_at(d, at + 2); at += 4 }
+        else { dx = u8_at(d, at).to_u8().to_i8().to_f32(); dy = u8_at(d, at + 1).to_u8().to_i8().to_f32(); at += 2 }
+        if flags & 2 == 0 { dx = 0.0; dy = 0.0 }
+        let a: f32 = 1.0
+        let b: f32 = 0.0
+        let c: f32 = 0.0
+        let e: f32 = 1.0
+        if flags & 8 != 0 { a = i16_at(d, at) / 16384.0; e = a; at += 2 }
+        else if flags & 64 != 0 { a = i16_at(d, at) / 16384.0; e = i16_at(d, at + 2) / 16384.0; at += 4 }
+        else if flags & 128 != 0 {
+            a = i16_at(d, at) / 16384.0
+            b = i16_at(d, at + 2) / 16384.0
+            c = i16_at(d, at + 4) / 16384.0
+            e = i16_at(d, at + 6) / 16384.0
+            at += 8
+        }
+        let from = p.segs.len()
+        outline(mut p, d, s, g, depth + 1)
+        for i in from..p.segs.len() {
+            p.segs[i] = match p.segs[i] {
+                .Move { x, y } => .Move { x: a * x + c * y + dx, y: b * x + e * y + dy }
+                .Line { x, y } => .Line { x: a * x + c * y + dx, y: b * x + e * y + dy }
+                .Curve { x1, y1, x2, y2, x, y } => .Curve {
+                    x1: a * x1 + c * y1 + dx, y1: b * x1 + e * y1 + dy,
+                    x2: a * x2 + c * y2 + dx, y2: b * x2 + e * y2 + dy,
+                    x: a * x + c * y + dx, y: b * x + e * y + dy,
+                }
+            }
+        }
+        if flags & 32 == 0 || p.segs.len() > MAX_SEGS { return }
+    }
+}
+
+@derive(Copy)
+struct Knot { x: f32, y: f32, on: bool }
+
+fn simple(mut p: Pen, d: [u8], at: u64, rings: u64) {
+    if rings == 0 { return }
+    let n = u16_at(d, at + (rings - 1) * 2) + 1
+    if n > MAX_SEGS { return }
+    let flags: Vec<u64> = Vec.with_capacity(n)
+    let q = at + rings * 2 + 2 + u16_at(d, at + rings * 2)
+    while flags.len() < n {
+        let b = u8_at(d, q)
+        q += 1
+        flags.push(b)
+        if b & 8 != 0 {
+            let more = u8_at(d, q)
+            q += 1
+            while more > 0 && flags.len() < n { flags.push(b); more -= 1 }
+        }
+    }
+    let knots: Vec<Knot> = Vec.with_capacity(n)
+    let v: f32 = 0.0
+    for b in flags {
+        if b & 2 != 0 { let x = u8_at(d, q).to_f32(); v += if b & 16 != 0 { x } else { 0.0 - x }; q += 1 }
+        else if b & 16 == 0 { v += i16_at(d, q); q += 2 }
+        knots.push(Knot { x: std.f32.clamp(v, 0.0 - FAR, FAR), y: 0.0, on: b & 1 != 0 })
+    }
+    v = 0.0
+    for i in 0..n {
+        let b = flags[i]
+        if b & 4 != 0 { let y = u8_at(d, q).to_f32(); v += if b & 32 != 0 { y } else { 0.0 - y }; q += 1 }
+        else if b & 32 == 0 { v += i16_at(d, q); q += 2 }
+        knots[i].y = std.f32.clamp(v, 0.0 - FAR, FAR)
+    }
+    let from: u64 = 0
+    for r in 0..rings {
+        let to = std.num.min(u16_at(d, at + r * 2) + 1, n)
+        if to > from { ring(mut p, knots, from, to); from = to }
+    }
+}
+
+/// One closed contour. Two control points in a row have a point on the line halfway between them.
+/// TrueType contours run clockwise around ink, so the ring is walked backwards to match CFF.
+fn ring(mut p: Pen, knots: Vec<Knot>, from: u64, to: u64) {
+    let n = to - from
+    let first: u64 = 0
+    while first < n && !knots[from + first].on { first += 1 }
+    let start: Knot = if first < n { knots[from + first] } else { mid(knots[from], knots[to - 1]) }
+    // With no point on the curve, start halfway between the first and the last.
+    let steps: u64 = if first < n { n } else { n + 1 }
+    if first == n { first = 0 }
+    p.segs.push(.Move { x: start.x, y: start.y })
+    let here = start
+    let bend: Option<Knot> = .None
+    for i in 1..steps + 1 {
+        let k: Knot = if i == steps { start } else { knots[from + (first + n * 2 - i) % n] }
+        if bend is .Some(c) {
+            let to = if k.on || i == steps { k } else { mid(c, k) }
+            p.quad(here, c, to)
+            here = to
+            bend = if k.on || i == steps { .None } else { .Some(k) }
+        } else if k.on { p.segs.push(.Line { x: k.x, y: k.y }); here = k }
+        else { bend = .Some(k) }
+    }
+}
+
+fn mid(a: Knot, b: Knot) -> Knot { Knot { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0, on: true } }
+
+fn Pen.quad(mut p: Pen, a: Knot, c: Knot, b: Knot) {
+    p.segs.push(.Curve {
+        x1: a.x + (c.x - a.x) * 2.0 / 3.0, y1: a.y + (c.y - a.y) * 2.0 / 3.0,
+        x2: b.x + (c.x - b.x) * 2.0 / 3.0, y2: b.y + (c.y - b.y) * 2.0 / 3.0, x: b.x, y: b.y,
+    })
+}

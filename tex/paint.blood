@@ -1,0 +1,344 @@
+/// Turns a formula into pixels, and works out which cells of the terminal it covers.
+namespace tex
+
+/// The terminal's cells in pixels. `base` is how far down from the top of a cell its text stands.
+@derive(Copy, Eq)
+pub struct Cell { pub w: u32, pub h: u32, pub base: u32 }
+
+/// How a formula lies on the cells of the terminal.
+@derive(Copy)
+pub struct Place {
+    pub cols: u32
+    /// Rows above and below the one that holds the baseline.
+    pub above: u32
+    pub below: u32
+    /// Pixels to an em: what was asked for, or less if it was shrunk to fit.
+    pub em: f32
+    /// The baseline and the left edge of the formula, in pixels from the picture's top left.
+    pub base: f32
+    pub left: f32
+    pub cell: Cell
+}
+
+pub fn Place.rows(p: Place) -> u32 { p.above + 1 + p.below }
+
+/// The colours of a picture, 0xRRGGBB.
+@derive(Copy)
+pub struct Inks { pub text: u32, pub faint: u32 }
+
+/// Pixels as red, green, blue, alpha.
+pub struct Picture { pub w: u32, pub h: u32, pub data: Vec<u8> }
+
+/// No picture is larger than this many pixels. What would be is cut off at the right and below.
+pub const MAX_PIXELS: u64 = 8_388_608
+const MAX_SIDE: u32 = 8_192
+/// Pixels looked at for one picture, all marks together. Past this the rest is left out, so that marks
+/// piled on each other cannot take long.
+const MAX_WORK: u64 = 16_777_216
+
+/// A guess at a cell of this many pixels, for a terminal that says no more: where the text stands in
+/// most fonts. A setting should be able to correct `base`.
+pub fn Cell.guess(w: u32, h: u32) -> Cell { sane(Cell { w, h, base: (h.to_f32() * 0.79 + 0.5).to_u32() }) }
+
+/// The pixels to an em at which math is as large as the text. A cell is 0.6 em wide in nearly all
+/// fonts for terminals, and their small letters are larger than those of fonts for math.
+pub fn Cell.em(c: Cell) -> f32 { c.w.to_f32() / 0.6 * 1.13 }
+
+/// Lays a formula on the cells of a line of text, on the same baseline as the text.
+/// It is shrunk to fit one row if `least` (say 0.8) of its size is enough for that. Otherwise it keeps
+/// its size and takes rows above and below. `lean` says where the room goes that is left in the last
+/// cell: before the formula at 1, after it at 0. Use 1 before a comma, so that no gap comes between.
+pub fn Formula.place(x: Formula, em: f32, cell: Cell, least: f32, lean: f32) -> Place {
+    let cell = sane(cell)
+    let em = std.f32.clamp(em, 1.0, 512.0)
+    let up = cell.base.to_f32()
+    let down = (cell.h - cell.base).to_f32()
+    // Ink may touch the edge of the cell: a pixel over is not worth a row.
+    let fit = std.f32.min((up + 0.5) / std.f32.max(x.h * em, 0.001), (down + 0.5) / std.f32.max(x.d * em, 0.001))
+    if fit < 1.0 && fit >= least { em *= fit }
+    let high = std.f32.max(x.h * em - up - 0.5, 0.0) / cell.h.to_f32()
+    let low = std.f32.max(x.d * em - down - 0.5, 0.0) / cell.h.to_f32()
+    let above = whole(high)
+    let below = whole(low)
+    x.settle(em, cell, above, below, (above * cell.h + cell.base).to_f32(), lean)
+}
+
+/// Lays a formula on rows of its own, in the middle of as few as will do.
+pub fn Formula.place_alone(x: Formula, em: f32, cell: Cell) -> Place {
+    let cell = sane(cell)
+    let em = std.f32.clamp(em, 1.0, 512.0)
+    let tall = (x.h + x.d) * em
+    // A little air, so that it does not touch the text above and below.
+    let rows = std.num.max(whole((tall + 0.3 * em) / cell.h.to_f32()), 1)
+    let spare = (rows * cell.h).to_f32() - tall
+    x.settle(em, cell, 0, rows - 1, std.f32.round(spare / 2.0 + x.h * em), 0.5)
+}
+
+fn sane(c: Cell) -> Cell {
+    let h = std.num.clamp(c.h, 2, 1024)
+    Cell { w: std.num.clamp(c.w, 1, 1024), h, base: std.num.clamp(c.base, 1, h - 1) }
+}
+
+/// The whole cells it takes to hold `x`. What is over by a rounding error does not count: a formula
+/// shrunk to fit a row must fit it.
+fn whole(x: f32) -> u32 { std.f32.clamp(std.f32.ceil(x - 0.001), 0.0, 4096.0).to_u32() }
+
+fn Formula.settle(x: Formula, em: f32, cell: Cell, above: u32, below: u32, base: f32, lean: f32) -> Place {
+    let em = em
+    // Slanted letters lean out of their room, so leave a little beside them.
+    let air = 0.06 * em
+    let wide = std.f32.clamp(x.w * em + air, 1.0, 65_536.0)
+    let cols = std.num.max(whole(wide / cell.w.to_f32()), 1)
+    // A formula that is only just too wide is made a little smaller rather than given another cell.
+    let less = ((cols - 1) * cell.w).to_f32() / wide
+    if less > 0.96 { em *= less; wide *= less; air *= less; cols -= 1 }
+    let left = air / 2.0 + ((cols * cell.w).to_f32() - wide) * std.f32.clamp(lean, 0.0, 1.0)
+    // A picture has at most so many cells. The rest of a formula is cut off.
+    let above = std.num.min(above, MAX_CELLS - 1)
+    let below = std.num.min(below, MAX_CELLS - 1 - above)
+    Place { cols: std.num.min(cols, MAX_CELLS), above, below, em, base, left, cell }
+}
+
+/// A rectangle of a picture in pixels, from its top left corner.
+@derive(Copy, Show)
+pub struct Region { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+/// Where node `id` stands in the picture, to mark it or to put a cursor there.
+pub fn Formula.region(x: Formula, id: u32, at: Place) -> Region {
+    if id.to_u64() >= x.rooms.len() { return Region { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    let r = x.rooms[id]
+    Region { x: at.left + r.x * at.em, y: at.base - (r.y + r.h) * at.em, w: r.w * at.em, h: (r.h + r.d) * at.em }
+}
+
+/// The innermost node at a point of the picture, in pixels from its top left, or the whole formula.
+/// With `tree.nodes[id].at` a click on the picture finds its place in the source.
+pub fn Formula.under(x: Formula, at: Place, px: f32, py: f32) -> u32 {
+    let here = x.tree.root
+    loop {
+        let next: u32 = 0
+        let least: f32 = 0.0
+        for i in 0..x.tree.nodes[here].n.to_u64() {
+            let k = x.tree.kid(here, i)
+            if k == 0 { continue }
+            let s = x.region(k, at)
+            // A cell of the terminal is coarse, so what is short or thin gets some room.
+            let more = 0.1 * at.em
+            if px < s.x || px > s.x + s.w || py < s.y - more || py > s.y + s.h + more { continue }
+            // Of two that overlap, the smaller is meant.
+            let size = s.w * s.h
+            if next == 0 || size < least { next = k; least = size }
+        }
+        if next == 0 { break here }
+        here = next
+    }
+}
+
+/// Draws a formula where `at` puts it.
+pub fn Formula.paint(x: Formula, mut f: Font, at: Place, inks: Inks) -> Picture {
+    let w = std.num.min(at.cols * at.cell.w, MAX_SIDE)
+    let h = std.num.min(at.rows() * at.cell.h, MAX_SIDE)
+    if w.to_u64() * h.to_u64() > MAX_PIXELS { h = (MAX_PIXELS / w.to_u64()).to_u32() }
+    let out = Picture { w, h, data: Vec.filled(w.to_u64() * h.to_u64() * 4, 0) }
+    let c = Cover { w: w.to_u64(), h: h.to_u64(), cells: Vec.filled((w.to_u64() + 2) * h.to_u64(), 0.0), x0: 0, x1: 0, y0: 0, y1: 0 }
+    c.rest()
+    let work: u64 = 0
+    for m in x.marks {
+        c.mark(mut f, m.draw, at)
+        // A row costs something however narrow it is.
+        if c.x0 < c.x1 { work += (c.x1 - c.x0 + 8) * (c.y1 - c.y0) }
+        if work > MAX_WORK { break }
+        c.pour(mut out, match m.ink { PLAIN => inks.text, FAINT => inks.faint, _ => m.ink })
+    }
+    out
+}
+
+/// How much of each pixel a shape covers. Every edge adds the change it makes at its pixels, and
+/// `pour` sums them from left to right. That gives exact areas in one pass over the shape's own part
+/// of the picture, `x0` to `x1` and `y0` to `y1`.
+struct Cover { w: u64, h: u64, cells: Vec<f32>, x0: u64, x1: u64, y0: u64, y1: u64 }
+
+fn Cover.rest(mut c: Cover) {
+    c.x0 = c.w
+    c.x1 = 0
+    c.y0 = c.h
+    c.y1 = 0
+}
+
+fn Cover.mark(mut c: Cover, mut f: Font, d: Draw, at: Place) {
+    match d {
+        .Glyph { g, x, y, size } => {
+            let s = f.shape(g.to_u64())
+            c.outline(f.segs, s, at.left + x * at.em, at.base - y * at.em, size * at.em)
+        }
+        .Rule { x, y, w, h } => {
+            // Lines are whole pixels thick and lie on whole pixels, so they are sharp.
+            let (x0, x1) = snap(at.left + x * at.em, w * at.em)
+            let (y0, y1) = snap(at.base - (y + h) * at.em, h * at.em)
+            c.quad(x0, y0, x1, y0, x1, y1, x0, y1)
+        }
+        .Line { x, y, x1, y1, w } => {
+            let ax = at.left + x * at.em
+            let ay = at.base - y * at.em
+            let bx = at.left + x1 * at.em
+            let by = at.base - y1 * at.em
+            let n = std.f32.max(std.f32.sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay)), 0.001)
+            let half = std.f32.max(w * at.em, 1.0) / 2.0
+            let dx = (by - ay) / n * half
+            let dy = (bx - ax) / n * half
+            c.quad(ax + dx, ay - dy, bx + dx, by - dy, bx - dx, by + dy, ax - dx, ay + dy)
+        }
+    }
+}
+
+/// A length placed on whole pixels: thin ones become a whole number of them.
+fn snap(from: f32, long: f32) -> (f32, f32) {
+    if long > 6.0 { return (std.f32.round(from), std.f32.round(from + long)) }
+    let n = std.f32.max(std.f32.round(long), 1.0)
+    let a = std.f32.round(from + (long - n) / 2.0)
+    (a, a + n)
+}
+
+/// Four corners in order.
+fn Cover.quad(mut c: Cover, x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32, x3: f32, y3: f32) {
+    c.edge(x0, y0, x3, y3)
+    c.edge(x3, y3, x2, y2)
+    c.edge(x2, y2, x1, y1)
+    c.edge(x1, y1, x0, y0)
+}
+
+fn Cover.outline(mut c: Cover, segs: Vec<Seg>, s: Shape, dx: f32, dy: f32, k: f32) {
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+    let px: f32 = 0.0
+    let py: f32 = 0.0
+    for i in s.from..s.to {
+        match segs[i] {
+            .Move { x, y } => {
+                c.edge(px, py, sx, sy)
+                sx = dx + x * k
+                sy = dy - y * k
+                px = sx
+                py = sy
+            }
+            .Line { x, y } => {
+                let qx = dx + x * k
+                let qy = dy - y * k
+                c.edge(px, py, qx, qy)
+                px = qx
+                py = qy
+            }
+            .Curve { x1, y1, x2, y2, x, y } => {
+                c.curve(px, py, dx + x1 * k, dy - y1 * k, dx + x2 * k, dy - y2 * k, dx + x * k, dy - y * k)
+                px = dx + x * k
+                py = dy - y * k
+            }
+        }
+    }
+    c.edge(px, py, sx, sy)
+}
+
+/// A curve as short lines, enough of them that none strays more than a tenth of a pixel.
+fn Cover.curve(mut c: Cover, x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32, x3: f32, y3: f32) {
+    let bend = std.f32.max(std.f32.abs(x0 - 2.0 * x1 + x2) + std.f32.abs(y0 - 2.0 * y1 + y2), std.f32.abs(x1 - 2.0 * x2 + x3) + std.f32.abs(y1 - 2.0 * y2 + y3))
+    let n = std.f32.clamp(std.f32.ceil(std.f32.sqrt(bend * 7.5)), 1.0, 32.0)
+    let px = x0
+    let py = y0
+    for i in 1..n.to_u64() + 1 {
+        let t = i.to_f32() / n
+        let u = 1.0 - t
+        let a = u * u * u
+        let b = 3.0 * u * u * t
+        let d = 3.0 * u * t * t
+        let e = t * t * t
+        let qx = a * x0 + b * x1 + d * x2 + e * x3
+        let qy = a * y0 + b * y1 + d * y2 + e * y3
+        c.edge(px, py, qx, qy)
+        px = qx
+        py = qy
+    }
+}
+
+/// Adds one straight edge.
+fn Cover.edge(mut c: Cover, ax: f32, ay: f32, bx: f32, by: f32) {
+    if ay == by { return }
+    let (way, x0, y0, x1, y1): (f32, f32, f32, f32, f32) = if ay < by { (1.0, ax, ay, bx, by) } else { (-1.0, bx, by, ax, ay) }
+    let high = c.h.to_f32()
+    let wide = c.w.to_f32()
+    if y1 <= 0.0 || y0 >= high { return }
+    let slope = (x1 - x0) / (y1 - y0)
+    let x = if y0 < 0.0 { x0 - y0 * slope } else { x0 }
+    let from = std.f32.max(y0, 0.0)
+    let to = std.f32.min(y1, high)
+    let row = from.to_u64()
+    let last = std.num.min(std.f32.ceil(to).to_u64(), c.h)
+    let stride = c.w + 2
+    let end_x = x + slope * (to - from)
+    c.x0 = std.num.min(c.x0, std.f32.clamp(std.f32.min(x, end_x), 0.0, wide).to_u64())
+    c.x1 = std.num.max(c.x1, std.num.min(std.f32.ceil(std.f32.clamp(std.f32.max(x, end_x), 0.0, wide)).to_u64() + 1, c.w))
+    c.y0 = std.num.min(c.y0, row)
+    c.y1 = std.num.max(c.y1, last)
+    while row < last {
+        let top = std.f32.max(row.to_f32(), from)
+        let bottom = std.f32.min(row.to_f32() + 1.0, to)
+        let dy = bottom - top
+        let next = x + slope * dy
+        let d = dy * way
+        // Left of the picture counts for all of the row, right of it for none.
+        let a = std.f32.clamp(std.f32.min(x, next), 0.0, wide)
+        let b = std.f32.clamp(std.f32.max(x, next), 0.0, wide)
+        let start = row * stride
+        let ia = a.to_u64()
+        let fa = std.f32.floor(a)
+        let cb = std.f32.ceil(b)
+        let ib = cb.to_u64()
+        if ib <= ia + 1 {
+            let m = (a + b) / 2.0 - fa
+            c.cells[start + ia] += d - d * m
+            c.cells[start + ia + 1] += d * m
+        } else {
+            let s = 1.0 / (b - a)
+            let f = 1.0 - (a - fa)
+            let first = 0.5 * s * f * f
+            let g = b - cb + 1.0
+            let end = 0.5 * s * g * g
+            c.cells[start + ia] += d * first
+            if ib == ia + 2 { c.cells[start + ia + 1] += d * (1.0 - first - end) } else {
+                let second = s * (f + 0.5)
+                c.cells[start + ia + 1] += d * (second - first)
+                for i in ia + 2..ib - 1 { c.cells[start + i] += d * s }
+                let almost = second + (ib - ia - 3).to_f32() * s
+                c.cells[start + ib - 1] += d * (1.0 - almost - end)
+            }
+            c.cells[start + ib] += d * end
+        }
+        x = next
+        row += 1
+    }
+}
+
+/// Lays colour `ink` over the picture where the shape is, and gets ready for the next one.
+fn Cover.pour(mut c: Cover, mut p: Picture, ink: u32) {
+    let r = (ink >> 16).to_u8()
+    let g = (ink >> 8).to_u8()
+    let b = ink.to_u8()
+    if c.x0 < c.x1 { for y in c.y0..c.y1 {
+        let sum: f32 = 0.0
+        let start = y * (c.w + 2)
+        // An edge at the right end of the picture leaves something just past it.
+        let row: [f32] = c.cells.items.slice_mut(start + c.x0, start + c.x1 + 2)
+        let out: [u8] = p.data.items.slice_mut((y * c.w + c.x0) * 4, (y * c.w + c.x1) * 4)
+        for x in 0..c.x1 - c.x0 {
+            sum += row[x]
+            row[x] = 0.0
+            let a = (std.f32.min(std.f32.abs(sum), 1.0) * 255.0 + 0.5).to_u32()
+            if a == 0 { continue }
+            // Pieces of one long bracket lie on top of each other, so the larger counts, not the sum.
+            // Where two colours meet, so does the one that covers more.
+            let i = x * 4
+            if a.to_u8() >= out[i + 3] { out[i] = r; out[i + 1] = g; out[i + 2] = b; out[i + 3] = a.to_u8() }
+        }
+        row[c.x1 - c.x0] = 0.0
+        row[c.x1 - c.x0 + 1] = 0.0
+    } }
+    c.rest()
+}

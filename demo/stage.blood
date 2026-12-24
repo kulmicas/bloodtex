@@ -1,0 +1,83 @@
+/// What both demos stand on: the terminal, the pictures it has, and the theme.
+namespace demo
+
+struct Theme { back: u32, text: u32, faint: u32, head: u32, code: u32, bar: u32, wrong: u32 }
+
+const DARK: Theme = Theme { back: 0x0B0E14, text: 0xBFBDB6, faint: 0x565B66, head: 0xFFB454, code: 0xAAD94C, bar: 0x151A23, wrong: 0xE5534B }
+const LIGHT: Theme = Theme { back: 0xFCFCFC, text: 0x33373D, faint: 0xA0A6AC, head: 0xB35900, code: 0x4F7A00, bar: 0xECEEF0, wrong: 0xC93C37 }
+
+struct Stage {
+    shelf: tex.Shelf
+    /// Read when the first formula is, so a page without math costs nothing.
+    font: Vec<tex.Font>
+    looked: bool
+    cell: tex.Cell
+    light: bool
+    weight: f32
+    /// The terminal said that it shows pictures.
+    pictures: bool
+    wire: std.bytes.Bytes
+    sent: u64
+}
+
+fn Stage.new() -> Stage {
+    Stage { shelf: tex.Shelf.new((std.perf.now_ns() >> 8).to_u32() & 0xFF_FFFF), font: [], looked: false, cell: tex.Cell { w: 10, h: 20, base: 16 }, light: false, weight: 0.02, pictures: false, wire: std.bytes.Bytes.new(), sent: 0 }
+}
+
+fn Stage.theme(s: Stage) -> Theme { if s.light { LIGHT } else { DARK } }
+
+/// The bytes of the font to use: the one in `MATH_FONT`, or the first of the usual ones that is here.
+fn font_bytes() -> Vec<u8> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if std.sys.Env.var("MATH_FONT") is .Some(path) { return std.sys.Fs.read(path)? }
+    for path in tex.FONT_PATHS { if std.sys.Fs.exists(path)? { return std.sys.Fs.read(path)? } }
+    std.sys.Fs.read(tex.FONT_PATHS[0])?
+}
+
+fn Stage.load(mut s: Stage) needs { std.sys.Fs, std.sys.Env } {
+    if s.looked { return }
+    s.looked = true
+    let own = std.sys.Env.var("MATH_FONT") ?? ""
+    let paths: Vec<str> = [move own]
+    for path in tex.FONT_PATHS { paths.push(path.clone()) }
+    for path in paths {
+        let bytes = std.sys.Fs.read(path) catch { _ => { continue } }
+        let f = tex.Font.open(move bytes) catch { _ => { continue } }
+        s.font.push(f)
+        break
+    }
+    s.set_weight(s.weight)
+}
+
+fn Stage.set_weight(mut s: Stage, w: f32) {
+    s.weight = std.f32.clamp(w, 0.0, 0.1)
+    for f in mut s.font { f.set_weight(s.weight) }
+    s.shelf.clear(mut s.wire)
+}
+
+/// How to draw a formula: `close` if something is joined to its end, `cols` at most if it is not 0.
+fn Stage.ask(s: Stage, display: bool, close: bool, cols: u64) -> tex.Ask {
+    let t = s.theme()
+    tex.Ask { display, em: s.cell.em(), cell: s.cell, text: t.text, faint: t.faint, lean: if close { 1.0 } else { 0.5 }, cols: cols.to_u32() }
+}
+
+/// Takes the size of the terminal's cells from its size in pixels.
+fn Stage.fit(mut s: Stage, size: terminal.Winsize) {
+    if size.ws_col == 0 || size.ws_row == 0 || size.ws_xpixel == 0 || size.ws_ypixel == 0 { return }
+    let cell = tex.Cell.guess(size.ws_xpixel.to_u32() / size.ws_col.to_u32(), size.ws_ypixel.to_u32() / size.ws_row.to_u32())
+    if cell != s.cell { s.cell = cell; s.shelf.clear(mut s.wire) }
+}
+
+/// Writes the cells of a picture with its top left at `x`, `y`, as far as they are in `on`.
+fn put_picture(mut g: terminal.Grid, on: ui.tokens.Area, x: i64, y: i64, p: tex.Shown, back: terminal.Color) {
+    let style = terminal.style_fg_bg(terminal.hex_color(p.id), back)
+    for r in 0..p.rows() {
+        let row = y + r.to_i64()
+        if row < on.y.to_i64() || row >= (on.y + on.h).to_i64() { continue }
+        for c in 0..p.cols {
+            let col = x + c.to_i64()
+            if col < on.x.to_i64() { continue }
+            if col >= (on.x + on.w).to_i64() { break }
+            terminal.put_grapheme(mut g, col.to_u64(), row.to_u64(), tex.cell_text(r, c), style)
+        }
+    }
+}

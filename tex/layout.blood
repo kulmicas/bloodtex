@@ -1,0 +1,999 @@
+/// Puts a formula together by TeX's rules (The TeXbook, appendix G) with the font's own numbers.
+/// Everything is in em of the text size, y up from the baseline, so the result fits any size: a
+/// terminal now, a PDF later.
+namespace tex
+
+/// Something to draw, and the node that asked for it.
+@derive(Copy)
+pub struct Mark {
+    pub draw: Draw
+    pub node: u32
+    /// 0xRRGGBB, or `PLAIN` for the colour of the text.
+    pub ink: u32
+}
+
+@derive(Copy)
+pub enum Draw {
+    /// Glyph `g` at `size`, its pen at `x`, `y`.
+    Glyph { g: u32, x: f32, y: f32, size: f32 }
+    /// A filled rectangle from its lower left corner.
+    Rule { x: f32, y: f32, w: f32, h: f32 }
+    /// A slanted line `w` thick.
+    Line { x: f32, y: f32, x1: f32, y1: f32, w: f32 }
+}
+
+pub const PLAIN: u32 = 0xFFFF_FFFF
+/// For places still to be filled in.
+pub const FAINT: u32 = 0xFFFF_FFFE
+/// For commands that do not exist.
+pub const WRONG: u32 = 0xE5534B
+
+/// The room a node takes: from `x`, `w` wide, `h` above and `d` below the baseline at `y`.
+@derive(Copy)
+pub struct Room { pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0, pub d: f32 = 0.0 }
+
+/// A formula ready to draw at any size.
+pub struct Formula {
+    pub tree: Tree
+    pub marks: Vec<Mark>
+    /// The room of each node of the tree, by its index.
+    pub rooms: Vec<Room>
+    pub w: f32
+    pub h: f32
+    pub d: f32
+}
+
+/// The size and mood letters are set in: 0 display, 1 text, 2 script, 3 smaller. `tight` keeps powers low.
+@derive(Copy)
+struct Style { level: u8, tight: bool }
+
+@derive(Copy)
+struct Box { w: f32 = 0.0, h: f32 = 0.0, d: f32 = 0.0, lean: f32 = 0.0 }
+
+struct Setter {
+    marks: Vec<Mark> = []
+    areas: Vec<(u32, Room)> = []
+    ink: u32 = PLAIN
+    node: u32 = 0
+    depth: u64 = 0
+    /// Where the items of the whole formula stand, to break it into lines.
+    stops: Vec<Stop> = []
+    /// How tall `\middle` should be, once that is known.
+    middle: f32 = 0.0
+    twice: u64 = 0
+}
+
+@derive(Copy)
+struct Spot { marks: u64, areas: u64 }
+
+/// An item of the outermost row: what it is, where it is, and what drew it.
+@derive(Copy)
+struct Stop { node: u32, class: Class, space: bool, bar: bool, x: f32, box: Box, from: Spot, to: Spot }
+
+const MAX_MARKS: u64 = 40_000
+const RULE: f32 = 0.05
+
+/// Lays out LaTeX math. It never fails; `tree.notes` says what is wrong with the source.
+pub fn typeset(mut f: Font, source: [u8], display: bool) -> Formula { typeset_with(mut f, Macros {}, source, display, 0.0) }
+
+/// Lays out LaTeX math that may use the commands in `macros`. A display formula wider than `room` em is
+/// broken into lines before a relation or an operator, if it has any outside of brackets. 0 is no limit.
+pub fn typeset_with(mut f: Font, macros: Macros, source: [u8], display: bool, room: f32) -> Formula {
+    let t = parse_with(macros, source, display)
+    let l = Setter {}
+    let b = l.set(mut f, t, t.root, Style { level: if display { 0 } else { 1 }, tight: false })
+    if display && room > 0.0 && b.w > room { b = l.fold(b, room) }
+    let rooms: Vec<Room> = Vec.with_capacity(t.nodes.len())
+    for _ in 0..t.nodes.len() { rooms.push(Room {}) }
+    for a in l.areas { rooms[a.0] = a.1 }
+    Formula { tree: move t, marks: move l.marks, rooms: move rooms, w: b.w, h: b.h, d: b.d }
+}
+
+/// How far an inline formula fits in `room` em: the byte of the source after a relation or an operator
+/// outside of brackets, where it can go on as a formula of its own in the next line. `.None` if it fits
+/// whole, or cannot be broken early enough.
+pub fn break_before(mut f: Font, macros: Macros, source: [u8], room: f32) -> Option<u64> {
+    if defines(source) { return .None }
+    let t = parse_with(macros, source, false)
+    let l = Setter {}
+    let b = l.set(mut f, t, t.root, Style { level: 1, tight: false })
+    if b.w <= room { return .None }
+    let best: Option<u64> = .None
+    for i in 0..l.stops.len() {
+        let s = l.stops[i]
+        let n = t.nodes[s.node]
+        if s.x + s.box.w > room || n.kind == .Style || n.kind == .Colour { break }
+        if i + 1 >= l.stops.len() || !(s.class is .Rel | .Bin) { continue }
+        // What one command made has no place to break.
+        if t.nodes[l.stops[i + 1].node].at >= n.end { best = .Some(n.end.to_u64()) }
+    }
+    best
+}
+
+/// Breaks the outermost row into lines at most `room` wide, as far as its items allow. The best places
+/// are after a wide space, then before a relation, then before an operator, and those in brackets
+/// come last. Lines that go on with a relation stand under the first one if that is near the start.
+fn Setter.fold(mut l: Setter, b: Box, room: f32) -> Box {
+    let n = l.stops.len()
+    let indent = std.f32.min(2.0, room / 4.0)
+    // `x = ...` puts every later `=` under this one.
+    let under: Option<f32> = .None
+    for i in 1..n { if l.stops[i].class == .Rel { if l.stops[i].x < room * 0.3 { under = .Some(l.stops[i].x) }; break } }
+    // How good a place each item is to begin a line.
+    let ranks: Vec<u8> = Vec.with_capacity(n)
+    let deep: u64 = 0
+    let barred = false
+    for i in 0..n {
+        let s = l.stops[i]
+        if s.class == .Close { deep -= std.num.min(deep, 1) }
+        let wide = i > 0 && !s.space && l.stops[i - 1].space && l.stops[i - 1].box.w >= 0.9
+        // `\ ` stands before what begins anew, as a quantifier does.
+        let apart = i > 0 && s.class == .Ord && !s.space && l.stops[i - 1].space && l.stops[i - 1].box.w >= 0.24
+        // Bars open and close in turn.
+        let bar = s.bar
+        if bar && barred { deep -= std.num.min(deep, 1) }
+        ranks.push(if wide && deep == 0 { 4 } else if apart && deep == 0 { 3 } else if s.class == .Rel { if deep == 0 { 3 } else { 1 } } else if s.class == .Bin { if deep == 0 { 2 } else { 1 } } else { 0 })
+        if s.class == .Open || bar && !barred { deep += 1 }
+        if bar { barred = !barred }
+    }
+    let starts: Vec<u64> = [0]
+    let shifts: Vec<f32> = [0.0]
+    let first: u64 = 0
+    let dx: f32 = 0.0
+    let i: u64 = 1
+    while i < n {
+        let s = l.stops[i]
+        if s.space || s.x + s.box.w + dx <= room { i += 1; continue }
+        let best: u64 = 0
+        let to: f32 = 0.0
+        for j in first + 1..i + 1 {
+            if ranks[j] == 0 || best != 0 && ranks[j] < ranks[best] { continue }
+            let at = if ranks[j] == 4 { 0.0 } else if under is .Some(x) { if l.stops[j].class == .Rel { x } else { x + 1.1 } } else { indent }
+            // One that would stand no further left than now gains nothing.
+            if l.stops[j].x + dx > at + 0.5 { best = j; to = at }
+        }
+        if best == 0 { i += 1; continue }
+        dx = to - l.stops[best].x
+        if ranks[best] == 4 { under = .None }
+        starts.push(best)
+        shifts.push(dx)
+        first = best
+        i = best + 1
+    }
+    if starts.len() == 1 { return b }
+    let out = Box {}
+    let y: f32 = 0.0
+    let low: f32 = 0.0
+    for k in 0..starts.len() {
+        let to = if k + 1 < starts.len() { starts[k + 1] } else { n }
+        let h: f32 = 0.84
+        let d: f32 = 0.36
+        for i in starts[k]..to {
+            let s = l.stops[i]
+            h = std.f32.max(h, s.box.h)
+            d = std.f32.max(d, s.box.d)
+            if !s.space { out.w = std.f32.max(out.w, s.x + s.box.w + shifts[k]) }
+        }
+        if k == 0 { out.h = h } else { y -= low + 0.42 + h }
+        for i in starts[k]..to { l.shift(l.stops[i].from, l.stops[i].to, shifts[k], y) }
+        low = d
+    }
+    out.d = low - y
+    out
+}
+
+fn Setter.spot(l: Setter) -> Spot { Spot { marks: l.marks.len(), areas: l.areas.len() } }
+
+/// Moves everything drawn from `from` up to `to`.
+fn Setter.shift(mut l: Setter, from: Spot, to: Spot, dx: f32, dy: f32) {
+    if dx == 0.0 && dy == 0.0 { return }
+    for i in from.marks..to.marks {
+        l.marks[i].draw = match l.marks[i].draw {
+            .Glyph { g, x, y, size } => .Glyph { g, x: x + dx, y: y + dy, size }
+            .Rule { x, y, w, h } => .Rule { x: x + dx, y: y + dy, w, h }
+            .Line { x, y, x1, y1, w } => .Line { x: x + dx, y: y + dy, x1: x1 + dx, y1: y1 + dy, w }
+        }
+    }
+    for i in from.areas..to.areas {
+        l.areas[i].1.x += dx
+        l.areas[i].1.y += dy
+    }
+}
+
+fn Setter.move_by(mut l: Setter, from: Spot, dx: f32, dy: f32) { let to = l.spot(); l.shift(from, to, dx, dy) }
+
+fn Setter.draw(mut l: Setter, d: Draw) {
+    if l.marks.len() < MAX_MARKS { l.marks.push(Mark { draw: d, node: l.node, ink: l.ink }) }
+}
+
+fn Setter.rule(mut l: Setter, x: f32, y: f32, w: f32, h: f32) { l.draw(.Rule { x, y, w, h }) }
+
+fn scale(f: Font, s: Style) -> f32 { match s.level { 0 | 1 => 1.0, 2 => f.math.script, _ => f.math.script2 } }
+
+fn Style.up(s: Style) -> Style { Style { level: if s.level < 2 { 2 } else { 3 }, tight: s.tight } }
+
+fn Style.down(s: Style) -> Style { Style { level: if s.level < 2 { 2 } else { 3 }, tight: true } }
+
+fn Style.tightly(s: Style) -> Style { Style { level: s.level, tight: true } }
+
+/// Follows rows of one item down to it: `{x}` is as good as `x`.
+fn lone(t: Tree, id: u32) -> u32 {
+    let k = id
+    while t.nodes[k].kind == .Row && t.nodes[k].n == 1 && t.kid(k, 0) != 0 { k = t.kid(k, 0) }
+    k
+}
+
+/// Lays out node `id` with its pen at the origin.
+fn Setter.set(mut l: Setter, mut f: Font, t: Tree, id: u32, s: Style) -> Box {
+    if id == 0 || l.depth > 160 { return Box {} }
+    let n = t.nodes[id]
+    let outer = l.node
+    l.node = id
+    l.depth += 1
+    let at = l.areas.len()
+    l.areas.push((id, Room {}))
+    let b = match n.kind {
+        .Row | .Name => l.row(mut f, t, n, s, false)
+        .Char => l.char(mut f, n, s)
+        .Slot => l.slot(mut f, s)
+        .Space => Box { w: n.size * scale(f, s) }
+        .Style => Box {}
+        .Unknown => l.inked(mut f, t, n, s, if n.on { WRONG } else { l.ink })
+        .Colour => l.inked(mut f, t, n, s, n.a)
+        .Scripts => l.scripts(mut f, t, n, s)
+        .Frac => l.frac(mut f, t, n, s)
+        .Root => l.root(mut f, t, n, s)
+        .Fence => l.fence(mut f, t, n, s)
+        .Middle => l.tall(mut f, n.a, std.f32.max(l.middle, scale(f, s)), s)
+        .Big => l.tall(mut f, n.a, n.size * scale(f, s), s)
+        .Accent => l.accent(mut f, t, n, s)
+        .Bar => l.bar(mut f, t, n, s)
+        .Stack => l.stack(mut f, t, n, s)
+        .Arrow => l.arrow(mut f, t, n, s)
+        .Grid => l.grid(mut f, t, n, s)
+        .Boxed => l.boxed(mut f, t, n, s)
+        .Phantom => l.phantom(mut f, t, n, s)
+        .Lap => l.lap(mut f, t, n, s)
+        .Moved => l.moved(mut f, t, n, s)
+        .Strike => l.strike(mut f, t, n, s)
+    }
+    // A laid out twice node keeps its last place.
+    if at < l.areas.len() { l.areas[at].1 = Room { w: b.w, h: b.h, d: b.d } }
+    l.depth -= 1
+    l.node = outer
+    b
+}
+
+fn Setter.inked(mut l: Setter, mut f: Font, t: Tree, n: Node, s: Style, ink: u32) -> Box {
+    let old = l.ink
+    l.ink = ink
+    let b = l.row(mut f, t, n, s, false)
+    l.ink = old
+    b
+}
+
+/// Room between two atoms, in 18ths of an em; below 0 it is left out in scripts. (The TeXbook, page 170.)
+fn between(a: Class, b: Class) -> f32 {
+    match a {
+        .Ord => match b { .Op => 3.0, .Bin => -4.0, .Rel => -5.0, .Inner => -3.0, _ => 0.0 }
+        .Op => match b { .Ord | .Op => 3.0, .Rel => -5.0, .Inner => -3.0, _ => 0.0 }
+        .Bin => match b { .Ord | .Op | .Open | .Inner => -4.0, _ => 0.0 }
+        .Rel => match b { .Ord | .Op | .Open | .Inner => -5.0, _ => 0.0 }
+        .Open => 0.0
+        .Close => match b { .Op => 3.0, .Bin => -4.0, .Rel => -5.0, .Inner => -3.0, _ => 0.0 }
+        .Punct => match b { .Bin => 0.0, _ => -3.0 }
+        .Inner => match b { .Op => 3.0, .Bin => -4.0, .Rel => -5.0, .Close => 0.0, _ => -3.0 }
+    }
+}
+
+/// Items side by side. With `led`, something stands before them, as in the right half of an aligned pair.
+fn Setter.row(mut l: Setter, mut f: Font, t: Tree, n: Node, s: Style, led: bool) -> Box {
+    let out = Box {}
+    let s = s
+    let before: Option<Class> = if led { .Some(.Ord) } else { .None }
+    let outermost = l.depth == 1
+    for i in 0..n.n.to_u64() {
+        let k = t.item_of(n, i)
+        if k == 0 { continue }
+        let kid = t.nodes[k]
+        if kid.kind == .Style { s = Style { level: kid.a.to_u8(), tight: s.tight } }
+        let from = l.spot()
+        let gap: f32 = 0.0
+        if kid.kind != .Space && kid.kind != .Style {
+            let class = kid.class
+            if class == .Bin && !binds(before, after(t, n, i)) { class = .Ord }
+            if before is .Some(b) {
+                let mu = between(b, class)
+                gap = if mu >= 0.0 { mu } else if s.level < 2 { 0.0 - mu } else { 0.0 }
+            }
+            before = .Some(class)
+            kid.class = class
+        }
+        // `\implies` and `\iff` stand further apart than other arrows.
+        let wide = if kid.kind == .Char && kid.on && kid.class == .Rel && s.level < 2 { 5.0 / 18.0 * scale(f, s) } else { 0.0 }
+        // The colon of `f\colon A \to B` stands close to the `f`.
+        let colon = if kid.kind == .Char && kid.on && kid.class == .Punct { scale(f, s) / 18.0 } else { 0.0 }
+        let x = out.w + gap / 18.0 * scale(f, s) + wide + 2.0 * colon
+        let b = l.set(mut f, t, k, s)
+        l.move_by(from, x, 0.0)
+        if outermost { l.stops.push(Stop { node: k, class: if kid.kind == .Space || kid.kind == .Style { .Ord } else { kid.class }, space: kid.kind == .Space, bar: is_bar(t, k), x, box: b, from, to: l.spot() }) }
+        out.w = x + b.w + wide + 3.0 * colon
+        out.h = std.f32.max(out.h, b.h)
+        out.d = std.f32.max(out.d, b.d)
+        if kid.kind != .Style { out.lean = b.lean }
+    }
+    out
+}
+
+/// Whether an item is a `|`, with or without a power.
+fn is_bar(t: Tree, k: u32) -> bool {
+    let n = t.nodes[k]
+    let c = if n.kind == .Scripts { t.nodes[lone(t, t.item_of(n, 0))] } else { n }
+    c.kind == .Char && c.class == .Ord && (c.a == '|' || c.a == 0x2016)
+}
+
+/// The class of what follows item `i`, past any spaces.
+fn after(t: Tree, n: Node, i: u64) -> Option<Class> {
+    for j in i + 1..n.n.to_u64() {
+        let k = t.item_of(n, j)
+        if k != 0 && t.nodes[k].kind != .Space && t.nodes[k].kind != .Style { return .Some(t.nodes[k].class) }
+    }
+    .None
+}
+
+/// Whether an operator between these joins two things. If not it is a sign, as in `-x`.
+fn binds(before: Option<Class>, after: Option<Class>) -> bool {
+    let left = match before { .Some(c) => !(c is .Bin | .Op | .Rel | .Open | .Punct), .None => false }
+    let right = match after { .Some(c) => !(c is .Rel | .Close | .Punct), .None => true }
+    left && right
+}
+
+/// Draws glyph `g` and gives its room, from the ink up and down and the advance across.
+fn Setter.glyph(mut l: Setter, mut f: Font, g: u64, k: f32) -> Box {
+    let ink = f.shape(g)
+    l.draw(.Glyph { g: g.to_u32(), x: 0.0, y: 0.0, size: k })
+    Box { w: f.advance(g) * k, h: std.f32.max(ink.y1 * k, 0.0), d: std.f32.max(0.0 - ink.y0 * k, 0.0), lean: f.italic(g) * k }
+}
+
+fn Setter.char(mut l: Setter, mut f: Font, n: Node, s: Style) -> Box {
+    let k = scale(f, s)
+    let g = f.glyph(n.a)
+    if g == 0 { return l.missing(k) }
+    if n.class == .Op {
+        if s.level == 0 { g = larger(f, g, true, f.math.big_op) }
+        return l.centred(mut f, g, k)
+    }
+    if s.level >= 2 { g = f.small(g, s.level.to_u64() - 1) }
+    let b = l.glyph(mut f, g, k)
+    // TeX gives these room above, for the row they are in.
+    if n.a == 0x22EE { b.h += 0.3 * k }
+    b
+}
+
+/// A glyph moved so that its middle is on the axis, the height of a minus sign.
+fn Setter.centred(mut l: Setter, mut f: Font, g: u64, k: f32) -> Box {
+    let from = l.spot()
+    let b = l.glyph(mut f, g, k)
+    let ink = f.shape(g)
+    let dy = f.math.k[AXIS] * k - (ink.y0 + ink.y1) * k / 2.0
+    l.move_by(from, 0.0, dy)
+    Box { h: std.f32.max(ink.y1 * k + dy, 0.0), d: std.f32.max(0.0 - ink.y0 * k - dy, 0.0), ..b }
+}
+
+/// A character the font does not have: an empty frame.
+fn Setter.missing(mut l: Setter, k: f32) -> Box {
+    l.frame(0.05 * k, 0.0, 0.5 * k, 0.66 * k, 0.04 * k)
+    Box { w: 0.6 * k, h: 0.66 * k }
+}
+
+fn Setter.frame(mut l: Setter, x: f32, y: f32, w: f32, h: f32, line: f32) {
+    l.rule(x, y, w, line)
+    l.rule(x, y + h - line, w, line)
+    l.rule(x, y + line, line, h - 2.0 * line)
+    l.rule(x + w - line, y + line, line, h - 2.0 * line)
+}
+
+fn Setter.slot(mut l: Setter, mut f: Font, s: Style) -> Box {
+    let k = scale(f, s)
+    let old = l.ink
+    l.ink = FAINT
+    let g = f.glyph(0x2B1A)
+    let b = if g == 0 { l.missing(k) } else { l.glyph(mut f, g, k) }
+    l.ink = old
+    b
+}
+
+/// The smallest larger size of a glyph that is at least `need` em, or else the largest.
+fn larger(f: Font, g: u64, upright: bool, need: f32) -> u64 {
+    let d: [u8] = f.data
+    let at = f.growth(g, upright)
+    let best = g
+    if at == 0 { return g }
+    for i in 0..std.num.min(u16_at(d, at + 2), 32) {
+        let to = u16_at(d, at + 4 + i * 4)
+        if to >= f.count { break }
+        best = to
+        if u16_at(d, at + 6 + i * 4).to_f32() / f.upem >= need { break }
+    }
+    best
+}
+
+/// The largest size of a glyph that is at most `room` em wide.
+fn widest(f: Font, g: u64, room: f32) -> u64 {
+    let d: [u8] = f.data
+    let at = f.growth(g, false)
+    let best = g
+    if at == 0 { return g }
+    for i in 0..std.num.min(u16_at(d, at + 2), 32) {
+        let to = u16_at(d, at + 4 + i * 4)
+        if to >= f.count || u16_at(d, at + 6 + i * 4).to_f32() / f.upem > room { break }
+        best = to
+    }
+    best
+}
+
+/// Draws character `c` at least `need` em long, up or across, from the origin: a larger glyph if the
+/// font has one, else one put together from pieces. Gives its length.
+fn Setter.grow(mut l: Setter, mut f: Font, c: u32, need: f32, k: f32, upright: bool) -> Box {
+    let g = f.glyph(c)
+    if g == 0 { return l.missing(k) }
+    let want = need / k
+    let best = larger(f, g, upright, want)
+    let at = f.growth(g, upright)
+    let ink = f.shape(best)
+    let long = if upright { ink.y1 - ink.y0 } else { ink.x1 - ink.x0 }
+    let pieces: u64 = if at == 0 { 0 } else { sub_at(f.data, at, 0) }
+    if long >= want * 0.96 || pieces == 0 { return l.glyph(mut f, best, k) }
+    l.build(mut f, pieces, want, k, upright)
+}
+
+/// Puts a long bracket or arrow together from overlapping pieces.
+fn Setter.build(mut l: Setter, mut f: Font, at: u64, want: f32, k: f32, upright: bool) -> Box {
+    let n = std.num.min(u16_at(f.data, at + 4), 16)
+    let em = 1.0 / f.upem
+    let fixed: f32 = 0.0
+    let more: f32 = 0.0
+    let still: u64 = 0
+    let stretchy: u64 = 0
+    for i in 0..n {
+        let r = at + 6 + i * 10
+        let full = u16_at(f.data, r + 6).to_f32() * em
+        if u16_at(f.data, r + 8) & 1 != 0 { more += full; stretchy += 1 } else { fixed += full; still += 1 }
+    }
+    // The fewest repeats that are long enough with the least overlap.
+    let lap = f.math.overlap
+    let repeat: u64 = 1
+    let gain = more - lap * stretchy.to_f32()
+    if stretchy > 0 && gain > 0.001 {
+        let bare = fixed - lap * (still.to_f32() - 1.0)
+        repeat = std.f32.clamp(std.f32.ceil((want - bare) / gain), 0.0, 400.0).to_u64()
+    }
+    let count = still + stretchy * repeat
+    if count == 0 { return Box {} }
+    let total = fixed + more * repeat.to_f32()
+    let joints = std.f32.max(count.to_f32() - 1.0, 1.0)
+    // Spread what is left over among the joints, so the ends land where they should.
+    let lap = std.f32.max(lap, (total - want) / joints)
+    let pen: f32 = 0.0
+    let out = Box {}
+    let first = true
+    for i in 0..n {
+        let r = at + 6 + i * 10
+        let g = u16_at(f.data, r)
+        let full = u16_at(f.data, r + 6).to_f32() * em
+        let times: u64 = if u16_at(f.data, r + 8) & 1 != 0 { repeat } else { 1 }
+        for _ in 0..times {
+            if g >= f.count { continue }
+            if !first { pen -= std.f32.min(lap, full * 0.9) }
+            first = false
+            let ink = f.shape(g)
+            let from = l.spot()
+            let b = l.glyph(mut f, g, k)
+            if upright {
+                l.move_by(from, 0.0, (pen - ink.y0) * k)
+                out.w = std.f32.max(out.w, b.w)
+            } else {
+                l.move_by(from, (pen - ink.x0) * k, 0.0)
+                out.h = std.f32.max(out.h, b.h)
+                out.d = std.f32.max(out.d, b.d)
+            }
+            pen += full
+        }
+    }
+    if upright { out.h = pen * k } else { out.w = pen * k }
+    out
+}
+
+/// A bracket at least `need` em tall with its middle on the axis. 0 is an empty one.
+fn Setter.tall(mut l: Setter, mut f: Font, c: u32, need: f32, s: Style) -> Box {
+    let k = scale(f, s)
+    if c == 0 { return Box { w: 0.12 * k } }
+    let from = l.spot()
+    let b = l.grow(mut f, c, need, k, true)
+    let dy = f.math.k[AXIS] * k - (b.h - b.d) / 2.0
+    // Only what was drawn is known to reach below: a built one starts at 0.
+    let (lo, hi) = l.reach(f, from)
+    dy = f.math.k[AXIS] * k - (lo + hi) / 2.0
+    l.move_by(from, 0.0, dy)
+    Box { w: b.w, h: std.f32.max(hi + dy, 0.0), d: std.f32.max(0.0 - lo - dy, 0.0) }
+}
+
+/// The lowest and highest ink drawn since `from`.
+fn Setter.reach(l: Setter, f: Font, from: Spot) -> (f32, f32) {
+    let lo: f32 = 1.0e9
+    let hi: f32 = -1.0e9
+    for i in from.marks..l.marks.len() {
+        match l.marks[i].draw {
+            .Glyph { g, y, size, .. } => {
+                if f.known.lookup(g.to_u64()) is .Some(ink) { lo = std.f32.min(lo, y + ink.y0 * size); hi = std.f32.max(hi, y + ink.y1 * size) }
+            }
+            .Rule { y, h, .. } => { lo = std.f32.min(lo, y); hi = std.f32.max(hi, y + h) }
+            .Line { y, y1, .. } => { lo = std.f32.min(lo, std.f32.min(y, y1)); hi = std.f32.max(hi, std.f32.max(y, y1)) }
+        }
+    }
+    if lo > hi { (0.0, 0.0) } else { (lo, hi) }
+}
+
+/// How tall brackets around `b` should be: nearly all of it, as TeX has it.
+fn cover(f: Font, b: Box, k: f32) -> f32 {
+    let axis = f.math.k[AXIS] * k
+    let half = std.f32.max(b.h - axis, b.d + axis)
+    std.f32.max(half * 2.0 * 0.901, half * 2.0 - 0.5 * k)
+}
+
+fn Setter.scripts(mut l: Setter, mut f: Font, t: Tree, n: Node, s: Style) -> Box {
+    let k = scale(f, s)
+    let c = f.math.k
+    let inner = lone(t, t.item_of(n, 0))
+    let core = t.nodes[inner]
+    if core.limits == 2 || core.limits == 1 && s.level == 0 { return l.limits(mut f, t, n, s) }
+    let base = l.set(mut f, t, t.item_of(n, 0), s)
+    let letter = core.kind == .Char && core.class != .Op || core.kind == .Name
+    let below = t.item_of(n, 1)
+    let above = t.item_of(n, 2)
+    let from = l.spot()
+    let sub = l.set(mut f, t, below, s.down())
+    let split = l.spot()
+    let sup = l.set(mut f, t, above, s.up())
+    let end = l.spot()
+    let up = std.f32.max(if s.tight { c[SUP_UP_CRAMPED] } else { c[SUP_UP] } * k, sup.d + c[SUP_BOTTOM_MIN] * k)
+    let down = std.f32.max(c[SUB_DOWN] * k, sub.h - c[SUB_TOP_MAX] * k)
+    if !letter {
+        up = std.f32.max(up, base.h - c[SUP_DROP_MAX] * k)
+        down = std.f32.max(down, base.d + c[SUB_DROP_MIN] * k)
+    }
+    if below != 0 && above != 0 {
+        let short = c[SUBSUP_GAP] * k - ((up - sup.d) - (sub.h - down))
+        if short > 0.0 {
+            down += short
+            let lift = c[SUP_BOTTOM_MAX] * k - (up - sup.d)
+            if lift > 0.0 { up += lift; down -= lift }
+        }
+    }
+    // An integral leans over its lower limit; a letter leans under its power.
+    let (sub_x, sup_x) = if core.class == .Op && core.kind == .Char { (base.w - base.lean, base.w) } else { (base.w, base.w + base.lean) }
+    // Some letters have a corner cut out where a script may go.
+    if core.kind == .Char && core.class != .Op {
+        let g = f.glyph(core.a)
+        if s.level >= 2 { g = f.small(g, s.level.to_u64() - 1) }
+        if above != 0 { sup_x += k * std.f32.max(f.corner(g, false, (up - sup.d) / k), f.corner(g, false, base.h / k)) }
+        if below != 0 { sub_x += k * std.f32.max(f.corner(g, true, (sub.h - down) / k), f.corner(g, true, (0.0 - base.d) / k)) }
+    }
+    l.shift(from, split, sub_x, 0.0 - down)
+    l.shift(split, end, sup_x, up)
+    let out = Box { h: base.h, d: base.d, w: base.w }
+    if below != 0 { out.w = std.f32.max(out.w, sub_x + sub.w + c[SCRIPT_SPACE] * k); out.d = std.f32.max(out.d, down + sub.d); out.h = std.f32.max(out.h, sub.h - down) }
+    if above != 0 { out.w = std.f32.max(out.w, sup_x + sup.w + c[SCRIPT_SPACE] * k); out.h = std.f32.max(out.h, up + sup.h) }
+    out
+}
+
+/// Scripts above and below, as on a sum.
+fn Setter.limits(mut l: Setter, mut f: Font, t: Tree, n: Node, s: Style) -> Box {
+    let k = scale(f, s)
+    let c = f.math.k
+    let a = l.spot()
+    let base = l.set(mut f, t, t.item_of(n, 0), s)
+    let b = l.spot()
+    let sub = l.set(mut f, t, t.item_of(n, 1), s.down())
+    let m = l.spot()
+    let sup = l.set(mut f, t, t.item_of(n, 2), s.up())
+    let e = l.spot()
+    let w = std.f32.max(base.w, std.f32.max(sub.w, sup.w))
+    let out = Box { w, h: base.h, d: base.d }
+    l.shift(a, b, (w - base.w) / 2.0, 0.0)
+    if t.item_of(n, 1) != 0 {
+        let down = base.d + std.f32.max(c[LOWER_GAP] * k + sub.h, c[LOWER_DROP] * k)
+        l.shift(b, m, (w - sub.w - base.lean) / 2.0, 0.0 - down)
+        out.d = down + sub.d
+    }
+    if t.item_of(n, 2) != 0 {
+        let up = base.h + std.f32.max(c[UPPER_GAP] * k + sup.d, c[UPPER_RISE] * k)
+        l.shift(m, e, (w - sup.w + base.lean) / 2.0, up)
+        out.h = up + sup.h
+    }
+    out
+}
+
+fn Setter.frac(mut l: Setter, mut f: Font, t: Tree, n: Node, s: Style) -> Box {
+    let s = match n.style { 1 => Style { level: 0, tight: s.tight }, 2 => Style { level: 1, tight: s.tight }, _ => s }
+    let k = scale(f, s)
+    let c = f.math.k
+    let big = s.level == 0
+    let top = if big { Style { level: 1, tight: s.tight } } else { s.up() }
+    let start = l.spot()
+    let num = l.set(mut f, t, t.item_of(n, 0), top)
+    let split = l.spot()
+    let den = l.set(mut f, t, t.item_of(n, 1), top.tightly())
+    let end = l.spot()
+    // `\cfrac` gives each part the height of a line.
+    if n.size > 0.0 { num.h = std.f32.max(num.h, 0.84 * k); num.d = std.f32.max(num.d, 0.3 * k); den.h = std.f32.max(den.h, 0.84 * k) }
+    let axis = c[AXIS] * k
+    let up: f32 = 0.0
+    let down: f32 = 0.0
+    if n.on {
+        let half = c[FRAC_RULE] * k / 2.0
+        up = std.f32.max(c[if big { NUM_UP_DISPLAY } else { NUM_UP }] * k, axis + half + c[if big { NUM_GAP_DISPLAY } else { NUM_GAP }] * k + num.d)
+        down = std.f32.max(c[if big { DEN_DOWN_DISPLAY } else { DEN_DOWN }] * k, den.h + c[if big { DEN_GAP_DISPLAY } else { DEN_GAP }] * k + half - axis)
+    } else {
+        up = c[if big { STACK_UP_DISPLAY } else { STACK_UP }] * k
+        down = c[if big { STACK_DOWN_DISPLAY } else { STACK_DOWN }] * k
+        let short = c[if big { STACK_GAP_DISPLAY } else { STACK_GAP }] * k - ((up - num.d) - (den.h - down))
+        if short > 0.0 { up += short / 2.0; down += short / 2.0 }
+    }
+    let w = std.f32.max(num.w, den.w)
+    let pad = 0.1 * k
+    l.shift(start, split, pad + (w - num.w) / 2.0, up)
+    l.shift(split, end, pad + (w - den.w) / 2.0, 0.0 - down)
+    if n.on { l.rule(pad, axis - c[FRAC_RULE] * k / 2.0, w, c[FRAC_RULE] * k) }
+    let b = Box { w: w + pad * 2.0, h: up + num.h, d: down + den.d }
+    if n.a == 0 && n.b == 0 { b } else { l.around(mut f, start, b, n.a, n.b, s) }
+}
+
+/// Puts brackets that fit around what was drawn since `from`.
+fn Setter.around(mut l: Setter, mut f: Font, from: Spot, b: Box, left: u32, right: u32, s: Style) -> Box {
+    let need = cover(f, b, scale(f, s))
+    let end = l.spot()
+    let x = l.tall(mut f, left, need, s)
+    l.shift(from, end, x.w, 0.0)
+    let mark = l.spot()
+    let y = l.tall(mut f, right, need, s)
+    l.move_by(mark, x.w + b.w, 0.0)
+    Box { w: x.w + b.w + y.w, h: std.f32.max(b.h, std.f32.max(x.h, y.h)), d: std.f32.max(b.d, std.f32.max(x.d, y.d)) }
+}
+
+fn Setter.fence(mut l: Setter, mut f: Font, t: Tree, n: Node, s: Style) -> Box {
+    let from = l.spot()
+    let body = t.item_of(n, 0)
+    let outer = l.middle
+    let b = l.set(mut f, t, body, s)
+    let has = false
+    for i in 0..t.nodes[body].n.to_u64() { if t.nodes[t.kid(body, i)].kind == .Middle { has = true } }
+    // `\middle` needs the height of all of it, so the inside is laid out again. Nested ones would
+    // double the work each time, so only so many get their height.
+    if has && l.twice < 3 {
+        l.twice += 1
+        l.marks.truncate(from.marks)
+        l.areas.truncate(from.areas)
+        l.middle = cover(f, b, scale(f, s))
+        b = l.set(mut f, t, body, s)
+        l.twice -= 1
+    }
+    l.middle = outer
+    l.around(mut f, from, b, n.a, n.b, s)
+}
+
+fn Setter.root(mut l: Setter, mut f: Font, t: Tree, n: Node, s: Style) -> Box {
+    let k = scale(f, s)
+    let c = f.math.k
+    let start = l.spot()
+    let body = l.set(mut f, t, t.item_of(n, 0), s.tightly())
+    let end = l.spot()
+    let gap = c[if s.level == 0 { ROOT_GAP_DISPLAY } else { ROOT_GAP }] * k
+    let line = c[ROOT_RULE] * k
+    // Short insides get the height of a letter, so that roots side by side match.
+    let h = std.f32.max(body.h, 0.45 * k)
+    let need = h + body.d + gap + line
+    let sign = l.grow(mut f, 0x221A, need, k, true)
+    let (lo, hi) = l.reach(f, end)
+    // A sign that is too tall leaves the extra room above and below alike.
+    let extra = std.f32.max(hi - lo - need, 0.0) / 2.0
+    let top = h + gap + extra + line
+    l.move_by(end, 0.0, top - hi)
+    let wide = std.f32.max(sign.w, 0.1 * k)
+    l.shift(start, end, wide, 0.0)
+    l.rule(wide - 0.005 * k, top - line, body.w + 0.05 * k, line)
+    let out = Box { w: wide + body.w + 0.05 * k, h: top + line, d: std.f32.max(body.d, hi - lo - top) }
+    let degree = t.item_of(n, 1)
+    if degree == 0 { return out }
+    let all = l.spot()
+    let b = l.set(mut f, t, degree, Style { level: 3, tight: true })
+    let raise = (hi - lo) * f.math.degree_raise - (hi - lo - top)
+    // The degree sits in the crook of the sign, and pushes it right if it is wide.
+    let before = c[ROOT_BEFORE] * k
+    let move_to = std.f32.max(before + b.w + c[ROOT_AFTER] * k, 0.0)
+    l.shift(start, all, move_to, 0.0)
+    l.move_by(all, std.f32.max(move_to - c[ROOT_AFTER] * k - b.w, 0.0), raise + b.d)
+    Box { w: out.w + move_to, h: std.f32.max(out.h, raise + b.d + b.h), d: out.d }
+}
+
+/// The letter without its dot, to make room for an accent.
+fn undotted(c: u32) -> u32 { match c { 0x1D456 | 'i' | 0x131 => 0x1D6A4, 0x1D457 | 'j' => 0x1D6A5, _ => c } }
+
+fn Setter.accent(mut l: Setter, mut f: Font, t: Tree, n: Node, s: Style) -> Box {
+    let k = scale(f, s)
+    let inner = t.nodes[lone(t, t.item_of(n, 0))]
+    let from = l.spot()
+    let body = l.set(mut f, t, t.item_of(n, 0), s.tightly())
+    let centre = body.w / 2.0
+    if inner.kind == .Char {
+        let c = undotted(inner.a)
+        if c != inner.a && f.glyph(c) != 0 && !n.on && from.marks < l.marks.len() {
+            l.marks.truncate(from.marks)
+            let b = l.glyph(mut f, f.glyph(c), k)
+            body = b
+        }
+        centre = f.accent_at(f.glyph(c)) * k
+    }
+    let g = f.glyph(n.a)
+    if g == 0 { return body }
+    if n.on { g = widest(f, g, body.w / k) }
+    let ink = f.shape(g)
+    let up = body.h - std.f32.min(body.h, f.math.k[ACCENT_BASE] * k)
+    let mark = l.spot()
+    let _ = l.glyph(mut f, g, k)
+    // Most fonts say where an accent hangs. Where not, use the middle of its ink.
+    let hang = if glyph_value(f, f.math.accents, g) is .Some(x) { x } else { (ink.x0 + ink.x1) / 2.0 }
+    l.move_by(mark, centre - hang * k, up)
+    Box { w: body.w, h: std.f32.max(body.h, up + ink.y1 * k), d: body.d, lean: body.lean }
+}
+
+fn Setter.bar(mut l: Setter, mut f: Font, t: Tree, n: Node, s: Style) -> Box {
+    let k = scale(f, s)
+    let c = f.math.k
+    let body = l.set(mut f, t, t.item_of(n, 0), if n.on { s } else { s.tightly() })
+    let from = l.spot()
+    if n.a == 0 {
+        let line = c[if n.on { UNDER_RULE } else { OVER_RULE }] * k
+        // The font's gap suits a line over a word; closer looks right on letters.
+        let gap = std.f32.min(c[if n.on { UNDER_GAP } else { OVER_GAP }] * k, 0.12 * k)
+        if n.on { l.rule(0.0, 0.0 - body.d - gap - line, body.w, line) } else { l.rule(0.0, body.h + gap, body.w, line) }
+        return if n.on { Box { d: body.d + gap + line, ..body } } else { Box { h: body.h + gap + line, ..body } }
+    }
+    let _ = l.grow(mut f, n.a, body.w, k, false)
+    let (lo, hi) = l.reach(f, from)
+    let (left, right) = l.span(f, from)
+    let gap = 0.1 * k
+    let dy = if n.on { 0.0 - body.d - gap - hi } else { body.h + gap - lo }
+    l.move_by(from, body.w / 2.0 - (left + right) / 2.0, dy)
+    if n.on { Box { w: body.w, h: body.h, d: 0.0 - (lo + dy) } } else { Box { w: body.w, h: hi + dy, d: body.d } }
+}
+
+/// The leftmost and rightmost ink drawn since `from`.
+fn Setter.span(l: Setter, f: Font, from: Spot) -> (f32, f32) {
+    let lo: f32 = 1.0e9
+    let hi: f32 = -1.0e9
+    for i in from.marks..l.marks.len() {
+        if l.marks[i].draw is .Glyph { g, x, size, .. } {
+            if f.known.lookup(g.to_u64()) is .Some(ink) { lo = std.f32.min(lo, x + ink.x0 * size); hi = std.f32.max(hi, x + ink.x1 * size) }
+        }
+    }
+    if lo > hi { (0.0, 0.0) } else { (lo, hi) }
+}
+
+fn Setter.stack(mut l: Setter, mut f: Font, t: Tree, n: Node, s: Style) -> Box {
+    let k = scale(f, s)
+    let a = l.spot()
+    let body = l.set(mut f, t, t.item_of(n, 0), s)
+    let b = l.spot()
+    let top = l.set(mut f, t, t.item_of(n, 1), s.up())
+    let m = l.spot()
+    let low = l.set(mut f, t, t.item_of(n, 2), s.down())
+    let e = l.spot()
+    let w = std.f32.max(body.w, std.f32.max(top.w, low.w))
+    let gap = 0.12 * k
+    let out = Box { w, h: body.h, d: body.d }
+    l.shift(a, b, (w - body.w) / 2.0, 0.0)
+    if t.item_of(n, 1) != 0 { l.shift(b, m, (w - top.w) / 2.0, body.h + gap + top.d); out.h = body.h + gap + top.d + top.h }
+    if t.item_of(n, 2) != 0 { l.shift(m, e, (w - low.w) / 2.0, 0.0 - body.d - gap - low.h); out.d = body.d + gap + low.h + low.d }
+    out
+}
+
+fn Setter.arrow(mut l: Setter, mut f: Font, t: Tree, n: Node, s: Style) -> Box {
+    let k = scale(f, s)
+    let a = l.spot()
+    let top = l.set(mut f, t, t.item_of(n, 0), s.up())
+    let b = l.spot()
+    let low = l.set(mut f, t, t.item_of(n, 1), s.down())
+    let m = l.spot()
+    let need = std.f32.max(std.f32.max(top.w, low.w) + 0.7 * k, 1.4 * k)
+    let _ = l.grow(mut f, n.a, need, k, false)
+    let (left, right) = l.span(f, m)
+    let (lo, hi) = l.reach(f, m)
+    let w = std.f32.max(right - left, need)
+    let gap = 0.1 * k
+    l.move_by(m, (w - right - left) / 2.0, 0.0)
+    l.shift(a, b, (w - top.w) / 2.0, hi + gap + top.d)
+    l.shift(b, m, (w - low.w) / 2.0, lo - gap - low.h)
+    let out = Box { w, h: std.f32.max(hi, 0.0), d: std.f32.max(0.0 - lo, 0.0) }
+    if t.item_of(n, 0) != 0 { out.h = hi + gap + top.d + top.h }
+    if t.item_of(n, 1) != 0 { out.d = low.h + low.d + gap - lo }
+    out
+}
+
+fn Setter.boxed(mut l: Setter, mut f: Font, t: Tree, n: Node, s: Style) -> Box {
+    let k = scale(f, s)
+    let from = l.spot()
+    let b = l.set(mut f, t, t.item_of(n, 0), s)
+    let pad = 0.3 * k
+    let line = 0.05 * k
+    l.move_by(from, pad + line, 0.0)
+    let out = Box { w: b.w + 2.0 * (pad + line), h: b.h + pad + line, d: b.d + pad + line }
+    let old = l.ink
+    if n.on { l.ink = n.a }
+    l.frame(0.0, 0.0 - out.d, out.w, out.h + out.d, line)
+    l.ink = old
+    out
+}
+
+fn Setter.phantom(mut l: Setter, mut f: Font, t: Tree, n: Node, s: Style) -> Box {
+    let from = l.marks.len()
+    let b = l.set(mut f, t, t.item_of(n, 0), s)
+    l.marks.truncate(from)
+    match n.a { 1 => Box { w: b.w }, 2 => Box { h: b.h, d: b.d }, _ => b }
+}
+
+fn Setter.lap(mut l: Setter, mut f: Font, t: Tree, n: Node, s: Style) -> Box {
+    let from = l.spot()
+    let b = l.set(mut f, t, t.item_of(n, 0), s)
+    if n.a == 1 { return Box { w: b.w, lean: b.lean } }
+    l.move_by(from, match n.a { 2 => 0.0 - b.w, 4 => 0.0 - b.w / 2.0, _ => 0.0 }, 0.0)
+    Box { h: b.h, d: b.d }
+}
+
+fn Setter.moved(mut l: Setter, mut f: Font, t: Tree, n: Node, s: Style) -> Box {
+    let from = l.spot()
+    let b = l.set(mut f, t, t.item_of(n, 0), s)
+    let up = if n.on { f.math.k[AXIS] * scale(f, s) - (b.h - b.d) / 2.0 } else { n.size }
+    l.move_by(from, 0.0, up)
+    Box { w: b.w, h: std.f32.max(b.h + up, 0.0), d: std.f32.max(b.d - up, 0.0) }
+}
+
+fn Setter.strike(mut l: Setter, mut f: Font, t: Tree, n: Node, s: Style) -> Box {
+    let k = scale(f, s)
+    let b = l.set(mut f, t, t.item_of(n, 0), s)
+    let w = 0.05 * k
+    if n.a == 4 {
+        let axis = f.math.k[AXIS] * k
+        l.draw(.Line { x: b.w / 2.0 - 0.14 * k, y: axis - 0.36 * k, x1: b.w / 2.0 + 0.14 * k, y1: axis + 0.36 * k, w: 0.06 * k })
+        return b
+    }
+    if n.a == 8 { l.rule(0.0, f.math.k[AXIS] * k - w / 2.0, b.w, w); return b }
+    if n.a & 1 != 0 { l.draw(.Line { x: 0.0, y: 0.0 - b.d - 0.05 * k, x1: b.w, y1: b.h + 0.05 * k, w }) }
+    if n.a & 2 != 0 { l.draw(.Line { x: 0.0, y: b.h + 0.05 * k, x1: b.w, y1: 0.0 - b.d - 0.05 * k, w }) }
+    Box { h: b.h + 0.07 * k, d: b.d + 0.07 * k, ..b }
+}
+
+@derive(Copy)
+struct Laid { box: Box, from: Spot, to: Spot }
+
+fn Setter.grid(mut l: Setter, mut f: Font, t: Tree, n: Node, s: Style) -> Box {
+    let g: view Grid = t.grids[n.a]
+    let paired = g.look == .Aligned
+    let loose = paired || g.look is .Gathered | .Equations
+    let inner = Style { level: if loose { 0 } else if g.look == .Small { std.num.max(s.level, 2) } else { std.num.max(s.level, 1) }, tight: false }
+    // One line of a formula that is not displayed stays small.
+    if loose && g.rows == 1 { inner.level = s.level }
+    let k = scale(f, inner)
+    let start = l.spot()
+    let cells: Vec<Laid> = Vec.with_capacity(g.rows * g.cols)
+    let widths: Vec<f32> = Vec.with_capacity(g.cols)
+    for _ in 0..g.cols { widths.push(0.0) }
+    // Every row is at least a line high, so that lines keep their distance.
+    let (strut_h, strut_d): (f32, f32) = match g.look {
+        .Small => (0.78 * k, 0.3 * k), .Cases => (0.95 * k, 0.45 * k), .Matrix => (0.84 * k, 0.36 * k), _ => (0.84 * k, 0.36 * k)
+    }
+    let highs: Vec<f32> = []
+    let lows: Vec<f32> = []
+    for r in 0..g.rows {
+        let h = if g.rows == 1 && loose { 0.0 } else { strut_h }
+        let d = if g.rows == 1 && loose { 0.0 } else { strut_d }
+        for c in 0..g.cols {
+            let from = l.spot()
+            let id = t.item_of(n, r * g.cols + c)
+            let b = if paired && c % 2 == 1 && id != 0 { l.led(mut f, t, id, inner) } else { l.set(mut f, t, id, inner) }
+            cells.push(Laid { box: b, from, to: l.spot() })
+            widths[c] = std.f32.max(widths[c], b.w)
+            h = std.f32.max(h, b.h)
+            d = std.f32.max(d, b.d)
+        }
+        highs.push(h)
+        lows.push(d)
+    }
+    // Columns.
+    let gap: f32 = match g.look { .Small => 0.4 * k, .Equations => 0.28 * k, _ => 1.0 * k }
+    let lefts: Vec<f32> = []
+    // A little air inside the brackets.
+    let air = if g.look == .Matrix { 0.07 * k } else { 0.0 }
+    let x: f32 = if has(g.bars, 0) { gap / 2.0 } else { air }
+    for c in 0..g.cols {
+        if c > 0 { x += if paired { if c % 2 == 0 && !g.near { 2.0 * k } else { 0.0 } } else { gap } }
+        lefts.push(x)
+        x += widths[c]
+    }
+    x += if has(g.bars, g.cols) { gap / 2.0 } else { air }
+    let wide = x
+    // Rows, from the top down.
+    let line = RULE * k
+    let jot: f32 = if loose { 0.42 * k } else { 0.0 }
+    let tall: f32 = 0.0
+    let bases: Vec<f32> = []
+    for r in 0..g.rows {
+        if r > 0 { tall += jot + std.f32.max(g.gaps[r - 1] * k, 0.0 - lows[r - 1]) }
+        tall += highs[r]
+        bases.push(tall)
+        tall += lows[r]
+    }
+    let axis = f.math.k[AXIS] * scale(f, s)
+    let top = if g.rows == 1 { bases[0] } else { tall / 2.0 + axis }
+    for r in 0..g.rows {
+        for c in 0..g.cols {
+            let cell = cells[r * g.cols + c]
+            let how: u8 = if paired { if c % 2 == 0 { 'r' } else { 'l' } } else if g.align.is_empty() { 'c' } else { g.align[std.num.min(c, g.align.len() - 1)] }
+            let slack = widths[c] - cell.box.w
+            let dx = match how { 'l' => 0.0, 'r' => slack, _ => slack / 2.0 }
+            l.shift(cell.from, cell.to, lefts[c] + dx, top - bases[r])
+        }
+    }
+    for b in g.bars {
+        let x = if b == 0 { 0.0 } else if b >= g.cols { wide } else { lefts[b] - gap / 2.0 }
+        l.rule(x - line / 2.0, top - tall, line, tall)
+    }
+    for r in g.lines {
+        let y = if r == 0 { top } else if r >= g.rows { top - tall } else { top - bases[r] + highs[r] }
+        l.rule(0.0, y - line / 2.0, wide, line)
+    }
+    for part in g.parts {
+        let (r, a, b) = part
+        if a >= g.cols { continue }
+        let b = std.num.min(b, g.cols)
+        let y = if r == 0 { top } else if r >= g.rows { top - tall } else { top - bases[r] + highs[r] }
+        let x0 = if a == 0 { 0.0 } else { lefts[a] - gap / 2.0 }
+        let x1 = if b == g.cols { wide } else { lefts[b] - gap / 2.0 }
+        l.rule(x0, y - line / 2.0, x1 - x0, line)
+    }
+    let out = Box { w: wide, h: std.f32.max(top, 0.0), d: std.f32.max(tall - top, 0.0) }
+    if g.left != 0 || g.right != 0 {
+        out = l.around(mut f, start, out, g.left, g.right, s)
+        if g.look == .Cases && g.right == 0 { out.w -= 0.12 * k }
+    }
+    l.tags(mut f, t, g, out, bases, top)
+}
+
+fn has(xs: Vec<u64>, x: u64) -> bool { xs.contains(x) }
+
+/// A cell with something before it, so a relation at its start keeps its distance.
+fn Setter.led(mut l: Setter, mut f: Font, t: Tree, id: u32, s: Style) -> Box {
+    let at = l.areas.len()
+    l.areas.push((id, Room {}))
+    let outer = l.node
+    l.node = id
+    let b = l.row(mut f, t, t.nodes[id], s, true)
+    l.node = outer
+    l.areas[at].1 = Room { w: b.w, h: b.h, d: b.d }
+    b
+}
+
+/// Labels at the end of rows, in a column of their own.
+fn Setter.tags(mut l: Setter, mut f: Font, t: Tree, g: Grid, b: Box, bases: Vec<f32>, top: f32) -> Box {
+    let out = b
+    for r in 0..g.rows {
+        if g.tags[r] == 0 { continue }
+        let from = l.spot()
+        let tag = l.set(mut f, t, g.tags[r], Style { level: 1, tight: false })
+        l.move_by(from, b.w + 2.0, top - bases[r])
+        out.w = std.f32.max(out.w, b.w + 2.0 + tag.w)
+        out.h = std.f32.max(out.h, top - bases[r] + tag.h)
+        out.d = std.f32.max(out.d, bases[r] - top + tag.d)
+    }
+    out
+}

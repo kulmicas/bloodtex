@@ -1,0 +1,164 @@
+/// What a formula is made of. Every node knows the source that made it and the node it is in, so an
+/// editor can go from source to picture and back, and select by structure.
+namespace tex
+
+/// Index of a node in `Tree.nodes`. 0 means there is none.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// Items side by side. A `{group}` and `\text{...}` are rows too.
+    Row
+    /// One character, `a`.
+    Char
+    /// A place still to be filled in: `\frac{1}{}`.
+    Slot
+    /// Room, `size` em wide.
+    Space
+    /// A command that does not exist, shown as typed. `on` if more typing cannot make it right.
+    Unknown
+    /// `[base, below, above]`, where one of the last two may be 0.
+    Scripts
+    /// `[above, below]`, with a line if `on`, between the brackets `a` and `b`.
+    Frac
+    /// `[inside, degree or 0]`
+    Root
+    /// `[inside]` between brackets `a` and `b` that grow with it.
+    Fence
+    /// A bracket `a` that grows with the `Fence` around it: `\middle|`.
+    Middle
+    /// A bracket `a` of a fixed height, `size` em: `\big(`.
+    Big
+    /// `[inside]` under the accent `a`, which grows with it if `on`.
+    Accent
+    /// `[inside]` with a line (`a` is 0), brace or arrow `a` along it, above or, if `on`, below.
+    Bar
+    /// `[inside, above or 0, below or 0]`, the last two small: `\overset`.
+    Stack
+    /// `[above or 0, below or 0]` on an arrow `a` as long as they need: `\xrightarrow`.
+    Arrow
+    /// A named function: `\sin`, `\operatorname{rank}`. Its items are characters.
+    Name
+    /// Rows and columns; `a` is its place in `Tree.grids`.
+    Grid
+    /// From here to the end of the row, style `a`: 0 display, 1 text, 2 script, 3 smaller.
+    Style
+    /// `[inside]` in a frame.
+    Boxed
+    /// `[inside]` taking up room but not drawn. `a`: 1 keeps the width, 2 the height, 3 both.
+    Phantom
+    /// `[inside]` drawn as if it took no room. `a`: 1 no height, 2 no width and to the left, 3 no width and
+    /// to the right, 4 no width and in the middle.
+    Lap
+    /// `[inside]` moved up by `size` em, or with its middle at the height of a minus sign if `on`.
+    Moved
+    /// `[inside]` struck out. `a`: 1 up, 2 down, 3 both ways, 4 the short slash of `\not`, 8 straight across.
+    Strike
+    /// `[inside]` in the colour `a`, 0xRRGGBB.
+    Colour
+}
+
+@derive(Copy)
+pub struct Node {
+    pub kind: Kind
+    pub class: Class = .Ord
+    /// The source that made it: bytes `at` up to `end`.
+    pub at: u32 = 0
+    pub end: u32 = 0
+    /// The node it is in.
+    pub up: u32 = 0
+    /// Its own nodes: `n` of them from `from` in `Tree.kids`.
+    pub from: u32 = 0
+    pub n: u32 = 0
+    pub a: u32 = 0
+    pub b: u32 = 0
+    pub size: f32 = 0.0
+    pub on: bool = false
+    /// Where limits go: 0 beside, 1 above and below in display style, 2 always above and below.
+    pub limits: u8 = 0
+    /// The style a fraction asks for: 0 as it comes, 1 display, 2 text.
+    pub style: u8 = 0
+}
+
+/// A matrix, `cases` or a derivation. Cells are the node's items, row by row; a missing one is 0.
+pub struct Grid {
+    pub rows: u64 = 0
+    pub cols: u64 = 0
+    pub left: u32 = 0
+    pub right: u32 = 0
+    /// One of `l`, `c`, `r` for each column. The last one repeats.
+    pub align: Vec<u8> = []
+    /// Columns with a line before them, and rows with a line above them.
+    pub bars: Vec<u64> = []
+    pub lines: Vec<u64> = []
+    /// Lines over part of a row: above which row, and from which column up to which.
+    pub parts: Vec<(u64, u64, u64)> = []
+    /// The label at the end of each row, or 0.
+    pub tags: Vec<u32> = []
+    /// Extra room under each row, in em.
+    pub gaps: Vec<f32> = []
+    pub look: Look = .Matrix
+    /// No room between the pairs of `alignat`.
+    pub near: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Look {
+    Matrix
+    /// `smallmatrix` and `\substack`: script size, tightly packed.
+    Small
+    Cases
+    /// `aligned`: display style, columns in pairs that meet at the `&`.
+    Aligned
+    /// `gathered`: display style, each row centred.
+    Gathered
+    /// `eqnarray`: display style, with the relation in a column of its own.
+    Equations
+}
+
+/// Something wrong with the source, in words for a student.
+pub struct Note {
+    pub at: u32
+    pub end: u32
+    pub text: str
+    /// Only not finished yet: while typing, no reason to complain.
+    pub unfinished: bool = false
+}
+
+pub struct Tree {
+    pub nodes: Vec<Node> = []
+    pub kids: Vec<u32> = []
+    pub grids: Vec<Grid> = []
+    pub notes: Vec<Note> = []
+    pub root: u32 = 0
+}
+
+/// Item `i` of a node, or 0.
+@inline
+pub fn Tree.kid(t: Tree, id: u32, i: u64) -> u32 {
+    let n = t.nodes[id]
+    if i < n.n { t.kids[n.from.to_u64() + i] } else { 0 }
+}
+
+/// Item `i` of a node already at hand.
+@inline
+fn Tree.item_of(t: Tree, n: Node, i: u64) -> u32 { if i < n.n { t.kids[n.from.to_u64() + i] } else { 0 } }
+
+/// The innermost node that holds byte `at` of the source.
+pub fn Tree.at_source(t: Tree, at: u64) -> u32 {
+    let here = t.root
+    loop {
+        let next: u32 = 0
+        for i in 0..t.nodes[here].n.to_u64() {
+            let k = t.kid(here, i)
+            if k != 0 && at >= t.nodes[k].at && at < t.nodes[k].end { next = k; break }
+        }
+        if next == 0 { break here }
+        here = next
+    }
+}
+
+/// The empty places, in order: where `Tab` should go.
+pub fn Tree.slots(t: Tree) -> Vec<u32> {
+    let out = [i.to_u32() for i in 0..t.nodes.len() if t.nodes[i].kind == .Slot]
+    out.sort_by { a, b => t.nodes[a].at.cmp(t.nodes[b].at) }
+    out
+}

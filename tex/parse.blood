@@ -1,0 +1,1152 @@
+/// Reads LaTeX math. It never fails: whatever is typed gives a tree, and what is wrong is noted.
+/// Something left open is closed where its surroundings end, so half a formula draws as itself.
+namespace tex
+
+/// Longer formulas are cut off with a note. A page of homework has a few hundred bytes in each.
+pub const MAX_SOURCE: u64 = 16_384
+const MAX_NODES: u64 = 20_000
+const MAX_DEPTH: u64 = 72
+/// More advice than this helps nobody.
+const MAX_NOTES: u64 = 32
+const MAX_COLS: u64 = 64
+
+struct Parser {
+    t: Tree
+    at: u64 = 0
+    end: u64 = 0
+    depth: u64 = 0
+    display: bool = false
+    face: Face = .Italic
+    /// How many of each are open around here, so that a closing one can be matched or skipped.
+    braces: u64 = 0
+    fences: u64 = 0
+    grids: u64 = 0
+    /// The label for the row being read.
+    tag: u32 = 0
+    /// Items of the rows being read, one row after another.
+    open: Vec<u32> = []
+}
+
+/// What closes a list of items, besides the end of what is around it.
+@derive(Copy, Eq)
+enum Until { Outside, Bracket }
+
+/// Reads a formula: `display` for `$$...$$`.
+fn parse_plain(source: [u8], display: bool) -> Tree {
+    let p = Parser { t: Tree { nodes: [Node { kind: .Row }] }, end: std.num.min(source.len(), MAX_SOURCE), display }
+    if source.len() > MAX_SOURCE { p.note(MAX_SOURCE, source.len(), "This formula is too long, so the rest of it is not shown.") }
+    // The outside is read as a grid of one cell, so `\\` starts a new line as it does in KaTeX.
+    let g = Grid { look: .Gathered }
+    let from = p.open.len()
+    let first = p.grid(source, move g, 0, false)
+    first = p.plain(first)
+    p.open.push(first)
+    while p.at < p.end {
+        // Whatever is left closes something that is not open.
+        let at = p.at
+        p.stray(source)
+        if p.at == at { p.at += 1 }
+        let more = p.row(source, .Outside)
+        p.open.push(more)
+    }
+    if p.open.len() - from > 1 { p.t.root = p.close(Node { kind: .Row, end: p.end.to_u32() }, from) } else { p.t.root = first }
+    p.adopt()
+    p.t
+}
+
+/// A grid of one cell without a label is just that cell.
+fn Parser.plain(mut p: Parser, id: u32) -> u32 {
+    let n = p.t.nodes[id]
+    if n.kind != .Grid || n.n != 1 { return id }
+    let g = n.a.to_u64()
+    if p.t.grids[g].tags[0] != 0 || p.t.grids[g].left != 0 { return id }
+    p.t.kid(id, 0)
+}
+
+fn Parser.join(mut p: Parser, a: u32, b: u32) -> u32 {
+    let from = p.open.len()
+    p.open.push(a)
+    p.open.push(b)
+    p.close(Node { kind: .Row, at: p.t.nodes[a].at, end: p.t.nodes[b].end }, from)
+}
+
+/// Tells every node which one it is in.
+fn Parser.adopt(mut p: Parser) {
+    for i in 1..p.t.nodes.len() {
+        for j in 0..p.t.nodes[i].n.to_u64() {
+            let k = p.t.kid(i.to_u32(), j)
+            if k != 0 { p.t.nodes[k].up = i.to_u32() }
+        }
+    }
+    for g in 0..p.t.grids.len() {
+        for r in 0..p.t.grids[g].tags.len() {
+            let tag = p.t.grids[g].tags[r]
+            if tag != 0 { p.t.nodes[tag].up = p.t.root }
+        }
+    }
+}
+
+fn Parser.note(mut p: Parser, at: u64, end: u64, move text: str) {
+    let end = std.num.min(end, p.end)
+    let at = std.num.min(at, end)
+    if p.t.notes.len() < MAX_NOTES { p.t.notes.push(Note { at: at.to_u32(), end: end.to_u32(), text: move text }) }
+}
+
+fn Parser.unfinished(mut p: Parser, at: u64, end: u64, move text: str) {
+    let end = std.num.min(end, p.end)
+    let at = std.num.min(at, end)
+    if p.t.notes.len() < MAX_NOTES { p.t.notes.push(Note { at: at.to_u32(), end: end.to_u32(), text: move text, unfinished: true }) }
+}
+
+fn Parser.add(mut p: Parser, n: Node) -> u32 {
+    p.t.nodes.push(n)
+    (p.t.nodes.len() - 1).to_u32()
+}
+
+/// Adds a node whose items are the open ones from `from` on.
+fn Parser.close(mut p: Parser, n: Node, from: u64) -> u32 {
+    let n = n
+    n.from = p.t.kids.len().to_u32()
+    n.n = (p.open.len() - from).to_u32()
+    for i in from..p.open.len() { p.t.kids.push(p.open[i]) }
+    p.open.truncate(from)
+    p.add(n)
+}
+
+fn Parser.one(mut p: Parser, n: Node, a: u32) -> u32 {
+    let from = p.open.len()
+    p.open.push(a)
+    p.close(n, from)
+}
+
+fn Parser.two(mut p: Parser, n: Node, a: u32, b: u32) -> u32 {
+    let from = p.open.len()
+    p.open.push(a)
+    p.open.push(b)
+    p.close(n, from)
+}
+
+fn Parser.three(mut p: Parser, n: Node, a: u32, b: u32, c: u32) -> u32 {
+    let from = p.open.len()
+    p.open.push(a)
+    p.open.push(b)
+    p.open.push(c)
+    p.close(n, from)
+}
+
+fn Parser.slot(mut p: Parser, at: u64) -> u32 { p.add(Node { kind: .Slot, at: at.to_u32(), end: at.to_u32() }) }
+
+@inline
+fn Parser.byte(p: Parser, s: [u8]) -> u8 { if p.at < p.end { s[p.at] } else { 0 } }
+
+/// Steps over spaces and comments.
+fn Parser.skip(mut p: Parser, s: [u8]) {
+    while p.at < p.end {
+        let c = s[p.at]
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' { p.at += 1 }
+        else if c == '%' { while p.at < p.end && s[p.at] != '\n' { p.at += 1 } }
+        else { return }
+    }
+}
+
+/// The end of the command at `at`, which is a backslash.
+fn command_end(s: [u8], at: u64, end: u64) -> u64 {
+    let i = at + 1
+    while i < end && is_letter(s[i]) { i += 1 }
+    if i == at + 1 && i < end { i += utf8_len(s[i]) }
+    std.num.min(i, end)
+}
+
+/// Command names are short, so this takes no memory.
+fn word_at(s: [u8], from: u64, to: u64) -> str { std.text.from_utf8_lossy(s[from..to]) }
+
+fn is_letter(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+
+fn utf8_len(c: u8) -> u64 { if c < 0xc0 { 1 } else if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 } }
+
+/// Whether the command at the reading place is `name`, given with its backslash.
+fn Parser.sees(p: Parser, s: [u8], name: [u8]) -> bool {
+    let to = p.at + name.len()
+    if to > p.end || s[p.at..to] != name { return false }
+    to == p.end || !is_letter(s[to]) || !is_letter(name[name.len() - 1])
+}
+
+/// Whether what comes next closes something around this list.
+fn Parser.closed(p: Parser, s: [u8]) -> bool {
+    match p.byte(s) {
+        '}' => p.braces > 0
+        '&' => p.grids > 0
+        '\\' => p.grids > 0 && p.new_row(s) != 0 || p.grids > 1 && p.sees(s, b"\\end") || p.fences > 0 && p.sees(s, b"\\right")
+        _ => false
+    }
+}
+
+/// The length of what starts a new row here, or 0.
+fn Parser.new_row(p: Parser, s: [u8]) -> u64 {
+    if p.sees(s, b"\\\\") { 2 } else if p.sees(s, b"\\cr") { 3 } else if p.sees(s, b"\\newline") { 8 } else { 0 }
+}
+
+/// Skips something that closes nothing, and says so.
+fn Parser.stray(mut p: Parser, s: [u8]) {
+    let at = p.at
+    if p.byte(s) == '}' {
+        p.at += 1
+        p.note(at, p.at, "This } closes nothing. Take it out, or add a { before it.")
+    } else if p.byte(s) == '&' {
+        p.at += 1
+        p.note(at, p.at, "& separates columns, so it belongs in a matrix, cases or aligned. Write \\& for the sign itself.")
+    } else if p.sees(s, b"\\end") {
+        p.at += 4
+        let name = p.name(s)
+        p.note(at, p.at, "This \\end{$name} has no \\begin{$name} before it.")
+    } else if p.sees(s, b"\\right") {
+        p.at += 6
+        let _ = p.bracket(s)
+        p.note(at, p.at, "This \\right has no \\left before it.")
+    }
+}
+
+/// Reads items up to what closes the list, and makes a row of them.
+fn Parser.row(mut p: Parser, s: [u8], until: Until) -> u32 {
+    let start = p.at
+    let from = p.open.len()
+    if p.depth >= MAX_DEPTH || p.t.nodes.len() > MAX_NODES { let _ = p.too_deep() }
+    p.depth += 1
+    let face = p.face
+    loop {
+        p.skip(s)
+        if p.at >= p.end || p.t.nodes.len() > MAX_NODES || p.closed(s) { break }
+        if until == .Bracket && s[p.at] == ']' { break }
+        let before = p.at
+        let c = s[p.at]
+        if c == '}' || c == '&' || c == '\\' && (p.sees(s, b"\\end") || p.sees(s, b"\\right")) { p.stray(s) }
+        else if c == '\\' && p.new_row(s) != 0 { p.at += p.new_row(s) }
+        else if c == '\\' && p.infix(s) is .Some(x) { p.split(s, from, until, x) }
+        else {
+            let x = p.item(s)
+            if x != 0 { p.settle_dots(from, x); p.open.push(x) }
+        }
+        if p.at == before { p.at += 1 }
+    }
+    p.face = face
+    p.depth -= 1
+    p.close(Node { kind: .Row, at: start.to_u32(), end: p.at.to_u32() }, from)
+}
+
+/// `\dots` stand on the line, but in the middle before a plus or an equals sign.
+fn Parser.settle_dots(mut p: Parser, from: u64, next: u32) {
+    if p.open.len() <= from { return }
+    let id = p.open[p.open.len() - 1]
+    if p.t.nodes[id].kind == .Char && p.t.nodes[id].on && p.t.nodes[id].a == 0x2026 && p.t.nodes[next].class is .Bin | .Rel { p.t.nodes[id].a = 0x22EF }
+}
+
+/// The command between two halves here, if there is one: its length, and what goes around the halves.
+fn Parser.infix(p: Parser, s: [u8]) -> Option<(u64, u32, u32)> {
+    if p.sees(s, b"\\over") { return .Some((5, 0, 0)) }
+    if p.sees(s, b"\\choose") { return .Some((7, '(', ')')) }
+    if p.sees(s, b"\\atop") { return .Some((5, 0, 0)) }
+    if p.sees(s, b"\\brace") { return .Some((6, '{', '}')) }
+    if p.sees(s, b"\\brack") { return .Some((6, '[', ']')) }
+    .None
+}
+
+/// `{a \over b}` and `{n \choose k}`: everything so far goes above, the rest below.
+fn Parser.split(mut p: Parser, s: [u8], from: u64, until: Until, how: (u64, u32, u32)) {
+    let line = p.sees(s, b"\\over")
+    let at = p.at
+    p.at += how.0
+    let start: u64 = if from < p.open.len() { p.t.nodes[p.open[from]].at.to_u64() } else { at }
+    let above = p.close(Node { kind: .Row, at: start.to_u32(), end: at.to_u32() }, from)
+    let below = p.row(s, until)
+    let x = p.two(Node { kind: .Frac, class: .Inner, at: start.to_u32(), end: p.at.to_u32(), on: line, a: how.1, b: how.2 }, above, below)
+    p.open.push(x)
+}
+
+/// Reads one item with its scripts.
+fn Parser.item(mut p: Parser, s: [u8]) -> u32 {
+    let start = p.at
+    let c = s[p.at]
+    let base: u32 = if c == '^' || c == '_' || c == '\'' { p.slot(p.at) } else { p.atom(s) }
+    if base == 0 { return 0 }
+    let below: u32 = 0
+    let above: u32 = 0
+    let extra: u64 = 0
+    loop {
+        p.skip(s)
+        let at = p.at
+        let c = p.byte(s)
+        // Every one too many nests deeper.
+        if (above != 0 && (c == '^' || c == '\'') || below != 0 && c == '_') { extra += 1 }
+        if extra > 4 { break }
+        if c == '\\' {
+            if p.sees(s, b"\\limits") { p.at += 7; p.t.nodes[base].limits = 2 }
+            else if p.sees(s, b"\\nolimits") { p.at += 9; p.t.nodes[base].limits = 0 }
+            else if p.sees(s, b"\\displaylimits") { p.at += 14; p.t.nodes[base].limits = 1 }
+            else { break }
+        } else if c == '\'' {
+            let from = p.open.len()
+            while p.byte(s) == '\'' {
+                p.at += 1
+                let x = p.add(Node { kind: .Char, a: 0x2032, at: (p.at - 1).to_u32(), end: p.at.to_u32() })
+                p.open.push(x)
+            }
+            if p.byte(s) == '^' { p.at += 1; let x = p.argument(s, "after ^"); p.open.push(x) }
+            let marks = p.close(Node { kind: .Row, at: at.to_u32(), end: p.at.to_u32() }, from)
+            above = if above == 0 { marks } else { p.join(above, marks) }
+        } else if c == '^' || c == '_' {
+            p.at += 1
+            let x = p.argument(s, if c == '^' { "after ^" } else { "after _" })
+            let old = if c == '^' { above } else { below }
+            if old != 0 {
+                let which: str = if c == '^' { "powers" } else { "indices" }
+                p.note(at, p.at, "Two $which in a row. Put braces around the part that belongs together.")
+                x = p.join(old, x)
+            }
+            if c == '^' { above = x } else { below = x }
+        } else { break }
+    }
+    if above == 0 && below == 0 { return base }
+    let class = p.t.nodes[base].class
+    p.three(Node { kind: .Scripts, class, at: start.to_u32(), end: last_end(p.t, base, below, above) }, base, below, above)
+}
+
+fn last_end(t: Tree, a: u32, b: u32, c: u32) -> u32 {
+    std.num.max(t.nodes[a].end, std.num.max(t.nodes[b].end, t.nodes[c].end))
+}
+
+/// Reads what a command works on: a `{group}`, or else one item. An empty place gives a slot.
+fn Parser.argument(mut p: Parser, s: [u8], what: str) -> u32 {
+    p.skip(s)
+    let at = p.at
+    if p.at >= p.end || p.closed(s) || s[p.at] == '&' || s[p.at] == '}' {
+        p.unfinished(at, at, "Something is missing here, $what.")
+        return p.slot(at)
+    }
+    if s[p.at] == '{' { return p.group(s) }
+    if s[p.at] == '^' || s[p.at] == '_' {
+        p.unfinished(at, at, "Something is missing here, $what.")
+        return p.slot(at)
+    }
+    // `\hat\hat\hat...` goes deeper without any braces.
+    if p.depth >= MAX_DEPTH { return p.too_deep() }
+    p.depth += 1
+    let x = p.atom(s)
+    p.depth -= 1
+    if x == 0 { p.slot(at) } else { x }
+}
+
+fn Parser.too_deep(mut p: Parser) -> u32 {
+    p.note(p.at, p.end, "This formula is too deep or too long, so the rest of it is not shown.")
+    p.at = p.end
+    p.slot(p.at)
+}
+
+/// Reads `{...}`. An empty one is a slot.
+fn Parser.group(mut p: Parser, s: [u8]) -> u32 {
+    let at = p.at
+    p.at += 1
+    p.braces += 1
+    let id = p.row(s, .Outside)
+    p.braces -= 1
+    if p.byte(s) == '}' { p.at += 1 } else { p.unfinished(at, at + 1, "This { is never closed. Add a } where it should end.") }
+    p.t.nodes[id].at = at.to_u32()
+    p.t.nodes[id].end = p.at.to_u32()
+    if p.t.nodes[id].n == 0 { p.t.nodes[id].kind = .Slot }
+    id
+}
+
+/// Reads `[...]` if there is one.
+fn Parser.option(mut p: Parser, s: [u8]) -> u32 {
+    p.skip(s)
+    if p.byte(s) != '[' { return 0 }
+    let at = p.at
+    p.at += 1
+    let id = p.row(s, .Bracket)
+    if p.byte(s) == ']' { p.at += 1 } else { p.unfinished(at, at + 1, "This [ is never closed. Add a ] where it should end.") }
+    if p.t.nodes[id].n == 0 { p.t.nodes[id].kind = .Slot }
+    id
+}
+
+/// Reads one item without scripts. 0 means it draws nothing.
+fn Parser.atom(mut p: Parser, s: [u8]) -> u32 {
+    let at = p.at
+    let c = s[at]
+    if c == '{' {
+        let id = p.group(s)
+        // `{}` alone is how people write "nothing", as in `{}_nC_k`.
+        if p.t.nodes[id].kind == .Slot { p.t.nodes[id].kind = .Row }
+        return id
+    }
+    if c == '\\' {
+        p.at = command_end(s, at, p.end)
+        return p.command(s, at)
+    }
+    if c == '~' { p.at += 1; return p.space(at, 0.25) }
+    if c == '$' { p.at += 1; p.note(at, p.at, "A $$ inside a formula. Write \\$$ for the sign itself."); return 0 }
+    let code = p.scalar(s)
+    p.char(code, at)
+}
+
+/// Reads one character of UTF-8. Bytes that are not give U+FFFD.
+fn Parser.scalar(mut p: Parser, s: [u8]) -> u32 {
+    let c = s[p.at]
+    if c < 128 { p.at += 1; return c.to_u32() }
+    let n = std.num.min(utf8_len(c), p.end - p.at)
+    let x: u32 = 0xFFFD
+    if n > 1 {
+        x = c.to_u32() & (0x7f >> n.to_u32())
+        for i in 1..n {
+            let b = s[p.at + i]
+            if b & 0xc0 != 0x80 { p.at += i; return 0xFFFD }
+            x = x << 6 | b.to_u32() & 0x3f
+        }
+    }
+    p.at += n
+    if x > 0x10FFFF { 0xFFFD } else { x }
+}
+
+fn Parser.char(mut p: Parser, c: u32, at: u64) -> u32 {
+    let class = class_of(c)
+    let to: u32 = match c { '-' => 0x2212, '*' => 0x2217, ':' => 0x2236, '\'' => 0x2032, _ => styled(c, p.face) }
+    p.add(Node { kind: .Char, class, a: to, at: at.to_u32(), end: p.at.to_u32(), limits: limits_of(c, class) })
+}
+
+/// Sums take their limits above and below, integrals beside.
+fn limits_of(c: u32, class: Class) -> u8 {
+    if class != .Op || c >= 0x222B && c <= 0x2233 { 0 } else { 1 }
+}
+
+fn Parser.space(mut p: Parser, at: u64, size: f32) -> u32 {
+    p.add(Node { kind: .Space, size, at: at.to_u32(), end: p.at.to_u32() })
+}
+
+/// Makes a node per letter of `word`, all from the source at `at`.
+fn Parser.letters(mut p: Parser, word: str, face: Face, at: u64) {
+    for c in word.chars() {
+        let end = p.at.to_u32()
+        let x = if c == ' ' { p.space(at, 0.16667) } else { p.add(Node { kind: .Char, a: styled(c, face), at: at.to_u32(), end }) }
+        p.open.push(x)
+    }
+}
+
+/// `\name` has been read; `at` is where it began. What is in it is one deeper, whatever it is.
+fn Parser.command(mut p: Parser, s: [u8], at: u64) -> u32 {
+    if p.depth >= MAX_DEPTH { return p.too_deep() }
+    p.depth += 1
+    let id = p.command_at(s, at)
+    p.depth -= 1
+    id
+}
+
+fn Parser.command_at(mut p: Parser, s: [u8], at: u64) -> u32 {
+    let word = word_at(s, at + 1, p.at)
+    if word.is_empty() { p.unfinished(at, p.at, "A command is starting here."); return p.unknown(s, at) }
+    if symbol(word) is .Some(x) {
+        let c = if x.0 >= 0x370 && x.0 <= 0x3FF { styled(x.0, p.face) } else { x.0 }
+        return p.add(Node { kind: .Char, class: x.1, a: c, at: at.to_u32(), end: p.at.to_u32(), limits: limits_of(x.0, x.1), on: word == "dots" || word == "colon" || word == "implies" || word == "impliedby" || word == "iff" })
+    }
+    for x in SPACES { if x.0 == word { return p.space(at, x.1) } }
+    for x in FUNCTIONS {
+        if x.0 == word {
+            let from = p.open.len()
+            p.letters(x.1, .Roman, at)
+            return p.close(Node { kind: .Name, class: .Op, limits: x.2, at: at.to_u32(), end: p.at.to_u32() }, from)
+        }
+    }
+    for x in ACCENTS {
+        if x.0 == word {
+            let body = p.argument(s, "under the accent")
+            return p.one(Node { kind: .Accent, a: x.1, on: x.2, at: at.to_u32(), end: p.at.to_u32() }, body)
+        }
+    }
+    for x in BARS {
+        if x.0 == word {
+            let body = p.argument(s, "for \\$word")
+            let brace = word.ends_with("brace") || word.ends_with("bracket") || word.ends_with("paren")
+            let (class, limits): (Class, u8) = if brace { (.Op, 2) } else { (.Ord, 0) }
+            return p.one(Node { kind: .Bar, class, limits, a: x.1, on: x.2, at: at.to_u32(), end: p.at.to_u32() }, body)
+        }
+    }
+    for x in ARROWS {
+        if x.0 == word {
+            let below = p.option(s)
+            let notes = p.t.notes.len()
+            let above = p.argument(s, "to go over the arrow")
+            // `\xrightarrow[below]{}` is how nothing is put there on purpose.
+            if below != 0 && p.t.nodes[above].kind == .Slot && p.t.notes.len() == notes { above = 0 }
+            return p.two(Node { kind: .Arrow, class: .Rel, a: x.1, at: at.to_u32(), end: p.at.to_u32() }, above, below)
+        }
+    }
+    for x in BIGS {
+        if x.0 == word {
+            let c = p.bracket(s)
+            if c == 0 { return 0 }
+            return p.add(Node { kind: .Big, class: x.2, a: c, size: x.1, at: at.to_u32(), end: p.at.to_u32() })
+        }
+    }
+    for x in TEXTS { if x.0 == word { return p.text(s, at, x.1) } }
+    for x in FACES {
+        if x.0 == word {
+            // `\bf` lasts to the end of its group, `\mathbf` for what follows it.
+            if word is "rm" | "bf" | "it" | "sf" | "tt" | "cal" | "frak" { p.face = x.1; return 0 }
+            let old = p.face
+            p.face = x.1
+            let id = p.argument(s, "for \\$word")
+            p.face = old
+            return id
+        }
+    }
+    for x in SETS {
+        if x.0 == word {
+            p.note(at, p.at, "LaTeX has no \\$word. Write \\mathbb{${std.text.from_scalar(x.1.to_u32())}} so that other tools read it too.")
+            return p.add(Node { kind: .Char, a: styled(x.1.to_u32(), .Double), at: at.to_u32(), end: p.at.to_u32() })
+        }
+    }
+    for x in AROUND {
+        if x.0 == word {
+            if !x.3 { p.note(at, p.at, "LaTeX has no \\$word by itself. Write the brackets with \\left and \\right, or make it with \\newcommand.") }
+            let body = p.argument(s, "for \\$word")
+            // The bar in the middle of a set or a product grows too.
+            for i in 0..p.t.nodes[body].n.to_u64() {
+                let k = p.t.kid(body, i)
+                if p.t.nodes[k].kind == .Char && p.t.nodes[k].a == '|' && word != "abs" { p.t.nodes[k].kind = .Middle; if x.1 == '{' { p.t.nodes[k].class = .Rel } }
+            }
+            return p.one(Node { kind: .Fence, class: .Inner, a: x.1, b: x.2, at: at.to_u32(), end: p.at.to_u32() }, body)
+        }
+    }
+    p.special(s, at, word)
+}
+
+/// The commands with a shape of their own.
+fn Parser.special(mut p: Parser, s: [u8], at: u64, word: str) -> u32 {
+    let a32 = at.to_u32()
+    match word {
+        "frac" | "dfrac" | "tfrac" | "cfrac" | "binom" | "dbinom" | "tbinom" => {
+            if word == "cfrac" { let _ = p.option(s) }
+            let line = word.ends_with("frac")
+            let above = p.argument(s, "to go on top")
+            let below = p.argument(s, "to go below")
+            let style: u8 = if word.starts_with("d") || word == "cfrac" { 1 } else if word.starts_with("t") { 2 } else { 0 }
+            let (a, b): (u32, u32) = if line { (0, 0) } else { ('(', ')') }
+            p.two(Node { kind: .Frac, class: .Ord, on: line, style, a, b, size: if word == "cfrac" { 1.0 } else { 0.0 }, at: a32, end: p.at.to_u32() }, above, below)
+        }
+        "sqrt" => {
+            let degree = p.option(s)
+            let body = p.argument(s, "under the root")
+            p.two(Node { kind: .Root, at: a32, end: p.at.to_u32() }, body, degree)
+        }
+        "left" => p.fence(s, at)
+        "middle" => {
+            let c = p.bracket(s)
+            if p.fences == 0 { p.note(at, p.at, "\\middle only works between \\left and \\right.") }
+            p.add(Node { kind: .Middle, a: c, at: a32, end: p.at.to_u32() })
+        }
+        "begin" => p.environment(s, at)
+        "substack" => {
+            p.skip(s)
+            if p.byte(s) != '{' { return p.slot(p.at) }
+            p.at += 1
+            p.braces += 1
+            let id = p.grid(s, Grid { look: .Small }, at, true)
+            p.braces -= 1
+            if p.byte(s) == '}' { p.at += 1 }
+            p.t.nodes[id].end = p.at.to_u32()
+            id
+        }
+        "overset" | "underset" | "stackrel" => {
+            let small = p.argument(s, "for \\$word")
+            let body = p.argument(s, "for \\$word")
+            let class: Class = if word == "stackrel" { .Rel } else { p.class_in(body) }
+            let (above, below): (u32, u32) = if word == "underset" { (0, small) } else { (small, 0) }
+            p.three(Node { kind: .Stack, class, at: a32, end: p.at.to_u32() }, body, above, below)
+        }
+        "genfrac" => {
+            let edge: [u32; 2] = [0, 0]
+            for i in 0..2u64 {
+                let text = p.name(s)
+                let c: u32 = 0
+                if text.len() > 0 && text != "." {
+                    let slash: u64 = if text.byte(0) == '\\' && text.len() > 1 { 1 } else { 0 }
+                    for x in text[slash..].chars() { c = styled(x, .Roman); break }
+                    if slash == 1 && text.len() > 2 { c = if symbol(text[1..]) is .Some(x) { x.0 } else { 0 } }
+                }
+                edge[i] = if grows(c) { c } else { 0 }
+            }
+            let line = p.name(s)
+            let style: u8 = match p.name(s) { "0" => 1, "1" => 2, _ => 0 }
+            let above = p.argument(s, "to go on top")
+            let below = p.argument(s, "to go below")
+            p.two(Node { kind: .Frac, class: .Ord, on: line.is_empty() || length(line) > 0.0, style, a: edge[0], b: edge[1], at: a32, end: p.at.to_u32() }, above, below)
+        }
+        "operatorname" | "operatornamewithlimits" => {
+            let star = p.byte(s) == '*' || word.len() > 12
+            if p.byte(s) == '*' { p.at += 1 }
+            let from = p.open.len()
+            p.skip(s)
+            let old = p.face
+            p.face = .Roman
+            let body = p.argument(s, "for the name")
+            p.face = old
+            p.open.push(body)
+            p.close(Node { kind: .Name, class: .Op, limits: if star { 1 } else { 0 }, at: a32, end: p.at.to_u32() }, from)
+        }
+        "varlimsup" | "varliminf" | "varinjlim" | "varprojlim" => {
+            let from = p.open.len()
+            p.letters("lim", .Roman, at)
+            let name = p.close(Node { kind: .Name, class: .Op, at: a32, end: p.at.to_u32() }, from)
+            let a: u32 = match word { "varinjlim" => 0x20EF, "varprojlim" => 0x20EE, _ => 0 }
+            p.one(Node { kind: .Bar, class: .Op, limits: 1, a, on: word != "varlimsup", at: a32, end: p.at.to_u32() }, name)
+        }
+        "mod" => {
+            let from = p.open.len()
+            let gap = p.space(at, if p.display { 1.0 } else { 0.66667 })
+            p.open.push(gap)
+            p.letters("mod", .Roman, at)
+            let after = p.space(at, 0.33333)
+            p.open.push(after)
+            p.close(Node { kind: .Row, at: a32, end: p.at.to_u32() }, from)
+        }
+        "pmod" | "pod" | "bmod" => {
+            let from = p.open.len()
+            if word == "bmod" {
+                p.letters("mod", .Roman, at)
+                return p.close(Node { kind: .Name, class: .Bin, at: a32, end: p.at.to_u32() }, from)
+            }
+            let gap = p.space(at, if p.display { 1.0 } else { 0.44444 })
+            p.open.push(gap)
+            let left = p.add(Node { kind: .Char, class: .Open, a: '(', at: a32, end: p.at.to_u32() })
+            p.open.push(left)
+            if word == "pmod" {
+                p.letters("mod", .Roman, at)
+                let gap = p.space(at, 0.33333)
+                p.open.push(gap)
+            }
+            let n = p.argument(s, "for the modulus")
+            p.open.push(n)
+            let right = p.add(Node { kind: .Char, class: .Close, a: ')', at: a32, end: p.at.to_u32() })
+            p.open.push(right)
+            p.close(Node { kind: .Row, at: a32, end: p.at.to_u32() }, from)
+        }
+        "not" => {
+            let x = p.argument(s, "to negate")
+            let n = p.t.nodes[x]
+            for pair in NEGATED {
+                if n.kind == .Char && pair.0 == n.a {
+                    p.t.nodes[x].a = pair.1
+                    p.t.nodes[x].class = .Rel
+                    p.t.nodes[x].at = a32
+                    return x
+                }
+            }
+            p.one(Node { kind: .Strike, class: n.class, a: 4, at: a32, end: p.at.to_u32() }, x)
+        }
+        "cancel" | "bcancel" | "xcancel" | "sout" => {
+            let x = p.argument(s, "to strike out")
+            let a: u32 = match word { "cancel" => 1, "bcancel" => 2, "sout" => 8, _ => 3 }
+            p.one(Node { kind: .Strike, a, at: a32, end: p.at.to_u32() }, x)
+        }
+        "boxed" | "fbox" => {
+            let x = p.argument(s, "to go in the box")
+            p.one(Node { kind: .Boxed, at: a32, end: p.at.to_u32() }, x)
+        }
+        "phantom" | "hphantom" | "vphantom" => {
+            let x = p.argument(s, "for \\$word")
+            let a: u32 = match word { "hphantom" => 1, "vphantom" => 2, _ => 3 }
+            p.one(Node { kind: .Phantom, a, at: a32, end: p.at.to_u32() }, x)
+        }
+        "smash" | "mathllap" | "llap" | "mathrlap" | "rlap" | "mathclap" | "clap" => {
+            if word == "smash" { let _ = p.option(s) }
+            let x = if word.len() < 5 && word != "smash" { p.text(s, at, .Roman) } else { p.argument(s, "for \\$word") }
+            let a: u32 = match word { "smash" => 1, "mathllap" | "llap" => 2, "mathrlap" | "rlap" => 3, _ => 4 }
+            p.one(Node { kind: .Lap, a, class: p.class_in(x), at: a32, end: p.at.to_u32() }, x)
+        }
+        "raisebox" | "vcenter" => {
+            let size = if word == "raisebox" { length(p.name(s)) } else { 0.0 }
+            let x = if word == "raisebox" { p.text(s, at, .Roman) } else { p.argument(s, "for \\$word") }
+            p.one(Node { kind: .Moved, size, on: word == "vcenter", at: a32, end: p.at.to_u32() }, x)
+        }
+        "mathstrut" => {
+            let x = p.add(Node { kind: .Char, a: '(', at: a32, end: p.at.to_u32() })
+            p.one(Node { kind: .Phantom, a: 2, at: a32, end: p.at.to_u32() }, x)
+        }
+        "mathchoice" => {
+            let x: [u32; 4] = [0; 4]
+            for i in 0..4u64 { x[i] = p.argument(s, "for \\mathchoice") }
+            if p.display { x[0] } else { x[1] }
+        }
+        "ensuremath" => p.argument(s, "for \\$word")
+        "href" => { let _ = p.name(s); p.argument(s, "to show for the link") }
+        "url" | "ref" | "eqref" => {
+            let from = p.open.len()
+            let name = p.name(s)
+            if word == "eqref" { p.letters("(", .Roman, at) }
+            p.letters(name, if word == "url" { .Mono } else { .Roman }, at)
+            if word == "eqref" { p.letters(")", .Roman, at) }
+            p.close(Node { kind: .Row, at: a32, end: p.at.to_u32() }, from)
+        }
+        "colorbox" | "fcolorbox" => {
+            // The frame gets the colour, since a filled box would hide the theme's own.
+            let from = p.at
+            let name = p.name(s)
+            if word == "fcolorbox" { let _ = p.name(s) }
+            let x = p.text(s, at, .Roman)
+            let box = p.one(Node { kind: .Boxed, at: a32, end: p.at.to_u32() }, x)
+            let .Some(a) = colour(name) else { p.note(from, p.at, "$name is not a colour here. Try red, blue, green, orange, purple or #ff0000."); return box }
+            p.t.nodes[box].on = true
+            p.t.nodes[box].a = a
+            box
+        }
+        "kern" | "mkern" | "hskip" | "mskip" => { let size = p.bare_length(s); p.space(at, size) }
+        "rule" => {
+            let _ = p.option(s)
+            let wide = p.name(s)
+            let _ = p.name(s)
+            p.space(at, length(wide))
+        }
+        "TeX" | "LaTeX" | "KaTeX" => {
+            let from = p.open.len()
+            p.letters(word, .Roman, at)
+            p.close(Node { kind: .Row, at: a32, end: p.at.to_u32() }, from)
+        }
+        "displaystyle" | "textstyle" | "scriptstyle" | "scriptscriptstyle" => {
+            let a: u32 = match word { "displaystyle" => 0, "textstyle" => 1, "scriptstyle" => 2, _ => 3 }
+            p.add(Node { kind: .Style, a, at: a32, end: p.at.to_u32() })
+        }
+        "mathbin" | "mathrel" | "mathord" | "mathop" | "mathopen" | "mathclose" | "mathpunct" | "mathinner" => {
+            let x = p.argument(s, "for \\$word")
+            let class: Class = match word {
+                "mathbin" => .Bin, "mathrel" => .Rel, "mathop" => .Op, "mathopen" => .Open, "mathclose" => .Close
+                "mathpunct" => .Punct, "mathinner" => .Inner, _ => .Ord
+            }
+            p.one(Node { kind: .Row, class, limits: if word == "mathop" { 1 } else { 0 }, at: a32, end: p.at.to_u32() }, x)
+        }
+        "tag" => {
+            if p.byte(s) == '*' { p.at += 1 }
+            let star = s[p.at - 1] == '*'
+            let from = p.open.len()
+            if !star { p.letters("(", .Roman, at) }
+            let x = p.text(s, at, .Roman)
+            p.open.push(x)
+            if !star { p.letters(")", .Roman, at) }
+            p.tag = p.close(Node { kind: .Row, at: a32, end: p.at.to_u32() }, from)
+            0
+        }
+        "label" | "hline" | "cline" | "hdashline" | "toprule" | "midrule" | "bottomrule" | "hfill" | "nonumber" | "notag" => {
+            // `\hline` counts at the start of a row, where `grid` reads it.
+            if word == "label" || word == "cline" { let _ = p.name(s) }
+            0
+        }
+        "hspace" | "mspace" => {
+            if p.byte(s) == '*' { p.at += 1 }
+            let text = p.name(s)
+            p.space(at, length(text))
+        }
+        "color" | "textcolor" => {
+            let from = p.at
+            let name = p.name(s)
+            let .Some(a) = colour(name) else {
+                p.note(from, p.at, "$name is not a colour here. Try red, blue, green, orange, purple or #ff0000.")
+                return 0
+            }
+            let x: u32 = if word == "color" { p.row(s, .Outside) } else { p.argument(s, "to colour") }
+            p.one(Node { kind: .Colour, class: p.class_in(x), a, at: a32, end: p.at.to_u32() }, x)
+        }
+        "{" => p.escaped('{', .Open, at)
+        "}" => p.escaped('}', .Close, at)
+        "|" => p.escaped(0x2016, .Ord, at)
+        "%" | "#" | "&" | "_" | "$$" => p.escaped(word.byte(0).to_u32(), .Ord, at)
+        _ => {
+            for x in NEARLY {
+                if x == word {
+                    p.note(at, p.at, "LaTeX has no \\$word. Write \\operatorname{$word} so that other tools read it too.")
+                    let from = p.open.len()
+                    p.letters(word, .Roman, at)
+                    return p.close(Node { kind: .Name, class: .Op, at: a32, end: p.at.to_u32() }, from)
+                }
+            }
+            let growing = p.at == p.end && begins(word)
+            if growing { p.unfinished(at, p.at, "A command is starting here.") }
+            else if p.t.notes.len() >= MAX_NOTES { }
+            else if word is "(" | ")" { p.note(at, p.at, "Leave \\$word out: the dollars around the formula already say that it is math.") }
+            else if word == "\\" { p.note(at, p.at, "\\\\ starts a new row, and words in \\text{...} have none. End the \\text first.") }
+            else if !is_letter(word.byte(0)) || word == "u" || word == "v" || word == "H" { p.note(at, p.at, "\\$word makes an accent in words, so it goes inside \\text{...}. Over math, try \\hat, \\tilde, \\bar or \\dot.") }
+            else if nearest(word) is .Some(near) { p.note(at, p.at, "There is no command \\$word. Did you mean \\$near?") }
+            else { p.note(at, p.at, "There is no command \\$word.") }
+            let id = p.unknown(s, at)
+            p.t.nodes[id].on = !growing
+            id
+        }
+    }
+}
+
+fn Parser.escaped(mut p: Parser, c: u32, class: Class, at: u64) -> u32 {
+    p.add(Node { kind: .Char, class, a: c, at: at.to_u32(), end: p.at.to_u32() })
+}
+
+/// The class an item has when it stands in for its command: that of a lone symbol, even in braces.
+fn Parser.class_in(p: Parser, id: u32) -> Class {
+    let n = p.t.nodes[id]
+    if n.kind == .Row && n.n == 1 { p.t.nodes[p.t.kid(id, 0)].class } else { n.class }
+}
+
+/// A command shown as it was typed.
+fn Parser.unknown(mut p: Parser, s: [u8], at: u64) -> u32 {
+    let from = p.open.len()
+    let to = p.at
+    p.at = at
+    while p.at < to {
+        let one = p.at
+        let c = p.scalar(s)
+        let x = p.add(Node { kind: .Char, a: styled(c, .Mono), at: one.to_u32(), end: p.at.to_u32() })
+        p.open.push(x)
+    }
+    p.close(Node { kind: .Unknown, at: at.to_u32(), end: to.to_u32() }, from)
+}
+
+/// Reads a bracket after `\left`, `\big` and the like. 0 is none, which `.` asks for.
+fn Parser.bracket(mut p: Parser, s: [u8]) -> u32 {
+    p.skip(s)
+    if p.at >= p.end || p.byte(s) == '}' || p.byte(s) == '&' { p.unfinished(p.at, p.at, "A bracket is missing here."); return 0 }
+    let at = p.at
+    if s[at] == '\\' {
+        let to = command_end(s, at, p.end)
+        let word = word_at(s, at + 1, to)
+        let c: u32 = match word { "{" => '{', "}" => '}', "|" => 0x2016, _ => 0 }
+        if c == 0 && symbol(word) is .Some(x) { if x.1 == .Open || x.1 == .Close || grows(x.0) { c = x.0 } }
+        if c == 0 { p.note(at, to, "\\$word is not a bracket. Write . for none."); return 0 }
+        p.at = to
+        return c
+    }
+    if s[at] == '{' {
+        // `\big{(}` is fine. In `\left{` the brace needs its backslash.
+        let word = p.name(s)
+        let c: u32 = match word { "(" | ")" | "[" | "]" | "|" | "/" => word.byte(0).to_u32(), "\\{" => '{', "\\}" => '}', "\\|" => 0x2016, _ => 0 }
+        if c != 0 { return c }
+        p.at = at
+        p.note(at, at + 1, "A brace that shows is written \\{ here.")
+        return 0
+    }
+    let c = p.scalar(s)
+    if c == '.' { return 0 }
+    if c == '<' { return 0x27E8 }
+    if c == '>' { return 0x27E9 }
+    if grows(c) { return c }
+    p.at = at
+    p.note(at, at + utf8_len(s[at]), "A bracket should be here. Write . for none.")
+    0
+}
+
+/// Characters that work as brackets.
+fn grows(c: u32) -> bool {
+    match c {
+        '(' | ')' | '[' | ']' | '{' | '}' | '|' | '/' | '\\' => true
+        0x2016 | 0x2191 | 0x2193 | 0x2195 | 0x21D1 | 0x21D3 | 0x21D5 => true
+        0x27E8 | 0x27E9 | 0x230A | 0x230B | 0x2308 | 0x2309 | 0x27E6 | 0x27E7 | 0x231C | 0x231D | 0x27EE | 0x27EF => true
+        _ => false
+    }
+}
+
+/// `\left( ... \right)`
+fn Parser.fence(mut p: Parser, s: [u8], at: u64) -> u32 {
+    let a = p.bracket(s)
+    p.fences += 1
+    let body = p.row(s, .Outside)
+    p.fences -= 1
+    let b: u32 = 0
+    if p.sees(s, b"\\right") { p.at += 6; b = p.bracket(s) }
+    else {
+        p.unfinished(at, at + 5, "This \\left has no \\right after it.")
+        b = match a { '(' => ')', '[' => ']', '{' => '}', 0x27E8 => 0x27E9, 0x230A => 0x230B, 0x2308 => 0x2309, _ => a }
+    }
+    p.one(Node { kind: .Fence, class: .Inner, a, b, at: at.to_u32(), end: p.at.to_u32() }, body)
+}
+
+/// Reads `{word}` as plain text.
+fn Parser.name(mut p: Parser, s: [u8]) -> str {
+    p.skip(s)
+    if p.byte(s) != '{' { return "" }
+    let from = p.at + 1
+    let to = from
+    while to < p.end && s[to] != '}' { to += 1 }
+    p.at = std.num.min(to + 1, p.end)
+    let text = std.text.from_utf8_lossy(s[from..to])
+    text.trim()
+}
+
+/// `\text{...}`: words, with spaces that count and `$...$` for math inside.
+fn Parser.text(mut p: Parser, s: [u8], at: u64, face: Face) -> u32 {
+    p.skip(s)
+    let from = p.open.len()
+    if p.byte(s) != '{' {
+        if p.at < p.end && !p.closed(s) {
+            let one = p.at
+            let c = p.scalar(s)
+            let x = p.add(Node { kind: .Char, a: styled(c, face), at: one.to_u32(), end: p.at.to_u32() })
+            p.open.push(x)
+        }
+        return p.close(Node { kind: .Row, at: at.to_u32(), end: p.at.to_u32() }, from)
+    }
+    let start = p.at
+    p.at += 1
+    let deep: u64 = 0
+    while p.at < p.end && p.t.nodes.len() < MAX_NODES {
+        let one = p.at
+        let c = s[one]
+        if c == '}' { if deep == 0 { break }; deep -= 1; p.at += 1; continue }
+        if c == '{' { deep += 1; p.at += 1; continue }
+        if c == '$' { p.math_in_text(s); continue }
+        if c == ' ' || c == '\n' || c == '\t' || c == '~' {
+            while p.at < p.end && (s[p.at] == ' ' || s[p.at] == '\n' || s[p.at] == '\t' || s[p.at] == '~') { p.at += 1 }
+            let x = p.space(one, 0.25)
+            p.open.push(x)
+            continue
+        }
+        if c == '\\' {
+            p.at = command_end(s, one, p.end)
+            let word = word_at(s, one + 1, p.at)
+            let mark: u32 = 0
+            for x in LETTER_MARKS { if x.0 == word { mark = x.1 } }
+            if mark != 0 && p.depth < MAX_DEPTH {
+                // `\'e` and `\'{e}`
+                let brace = p.byte(s) == '{'
+                if brace { p.at += 1 } else if p.byte(s) == ' ' && is_letter(word.byte(0)) { p.at += 1 }
+                if p.at < p.end && s[p.at] != '}' && s[p.at] != '\\' {
+                    let from = p.at
+                    let code = p.scalar(s)
+                    let letter = p.add(Node { kind: .Char, a: styled(code, face), at: from.to_u32(), end: p.at.to_u32() })
+                    let x = p.one(Node { kind: .Accent, a: mark, at: one.to_u32(), end: p.at.to_u32() }, letter)
+                    p.open.push(x)
+                }
+                if brace && p.byte(s) == '}' { p.at += 1 }
+                continue
+            }
+            let inner: Option<Face> = .None
+            for x in TEXTS { if x.0 == word { inner = .Some(x.1) } }
+            if inner is .Some(f) && p.depth < MAX_DEPTH {
+                p.depth += 1
+                let x = p.text(s, one, f)
+                p.depth -= 1
+                p.open.push(x)
+            } else {
+                let x = p.command(s, one)
+                if x != 0 { p.open.push(x) }
+            }
+            continue
+        }
+        let code = p.scalar(s)
+        let to: u32 = match code { '\'' => 0x2019, '`' => 0x2018, _ => styled(code, face) }
+        let x = p.add(Node { kind: .Char, a: to, at: one.to_u32(), end: p.at.to_u32() })
+        p.open.push(x)
+    }
+    if p.byte(s) == '}' { p.at += 1 } else { p.unfinished(start, start + 1, "This { is never closed. Add a } where it should end.") }
+    p.close(Node { kind: .Row, at: at.to_u32(), end: p.at.to_u32() }, from)
+}
+
+/// `$...$` inside `\text{...}`.
+fn Parser.math_in_text(mut p: Parser, s: [u8]) {
+    let from = p.at + 1
+    let to = from
+    while to < p.end && s[to] != '$' && s[to] != '}' { to += if s[to] == '\\' { 2 } else { 1 } }
+    to = std.num.min(to, p.end)
+    let end = p.end
+    let face = p.face
+    p.at = from
+    p.end = to
+    p.face = .Italic
+    let x = p.row(s, .Outside)
+    p.face = face
+    p.end = end
+    p.at = if to < end && s[to] == '$' { to + 1 } else { to }
+    p.open.push(x)
+}
+
+/// `\begin{name}...\end{name}`
+fn Parser.environment(mut p: Parser, s: [u8], at: u64) -> u32 {
+    let from = p.at
+    let name = p.name(s)
+    let g = Grid {}
+    let bare: view str = name[..name.len() - if name.ends_with("*") { 1 } else { 0 }]
+    match bare {
+        "matrix" => {}
+        "darray" | "subarray" => {
+            p.columns(s, mut g)
+            if bare == "subarray" { g.look = .Small }
+        }
+        "pmatrix" => { g.left = '('; g.right = ')' }
+        "bmatrix" => { g.left = '['; g.right = ']' }
+        "Bmatrix" => { g.left = '{'; g.right = '}' }
+        "vmatrix" => { g.left = '|'; g.right = '|' }
+        "Vmatrix" => { g.left = 0x2016; g.right = 0x2016 }
+        "smallmatrix" => { g.look = .Small }
+        "cases" | "dcases" => { g.look = .Cases; g.left = '{'; g.align = b"l" }
+        "rcases" | "drcases" => { g.look = .Cases; g.right = '}'; g.align = b"l" }
+        "aligned" | "align" | "split" | "flalign" => { g.look = .Aligned }
+        "eqnarray" => { g.look = .Equations; g.align = b"rcl" }
+        "alignat" | "alignedat" => { g.look = .Aligned; g.near = true; let _ = p.name(s) }
+        "gathered" | "gather" | "equation" | "multline" | "displaymath" => { g.look = .Gathered }
+        "array" | "tabular" => p.columns(s, mut g)
+        _ => {
+            if p.at == p.end { p.unfinished(at, p.at, "The kind of block goes here, such as {bmatrix}, {cases} or {aligned}."); return p.unknown(s, at) }
+            // It is read as a matrix, so that one wrong name is one complaint.
+            p.note(from, p.at, "There is no block called $name. Try pmatrix, bmatrix, cases or aligned.")
+        }
+    }
+    // `\begin{bmatrix*}[r]`
+    if name.ends_with("matrix*") && p.byte(s) == '[' {
+        while p.at < p.end && s[p.at] != ']' { if s[p.at] is 'l' | 'c' | 'r' && g.align.is_empty() { g.align.push(s[p.at]) }; p.at += 1 }
+        p.at = std.num.min(p.at + 1, p.end)
+    }
+    let id = p.grid(s, move g, at, true)
+    if p.sees(s, b"\\end") {
+        let from = p.at
+        p.at += 4
+        let other = p.name(s)
+        if other != name {
+            if p.at == p.end && s[p.at - 1] != '}' { p.unfinished(from, p.at, "This should be \\end{$name}.") }
+            else { p.note(from, p.at, "\\begin{$name} is closed by \\end{$other}. They should match.") }
+        }
+    } else { p.unfinished(at, from + name.len() + 2, "This \\begin{$name} has no \\end{$name} after it.") }
+    p.t.nodes[id].end = p.at.to_u32()
+    id
+}
+
+/// Reads the columns of an array: `{cc|c}`.
+fn Parser.columns(mut p: Parser, s: [u8], mut g: Grid) {
+    let _ = p.option(s)
+    let spec = p.name(s)
+    for c in spec.chars() {
+        if c == 'l' || c == 'c' || c == 'r' { if g.align.len() < MAX_COLS { g.align.push(c.to_u8()) } }
+        else if (c == '|' || c == ':') && g.bars.len() < MAX_COLS { g.bars.push(g.align.len()) }
+    }
+}
+
+/// Reads the lines between rows, before row `row`.
+fn Parser.lines(mut p: Parser, s: [u8], mut g: Grid, row: u64) {
+    loop {
+        p.skip(s)
+        let start = p.at
+        for w in ["\\hline", "\\hdashline", "\\toprule", "\\midrule", "\\bottomrule"] {
+            if p.sees(s, std.bytes.of_str(w)) { p.at += w.len(); if g.lines.len() < MAX_NODES / 8 { g.lines.push(row) }; break }
+        }
+        if p.sees(s, b"\\cline") {
+            // `\cline{2-3}` counts columns from 1.
+            p.at += 6
+            let text = p.name(s)
+            let mid = text.find("-") ?? text.len()
+            let a = std.num.parse_u64(text[..mid].trim()) ?? 0
+            let b = if mid < text.len() { std.num.parse_u64(text[mid + 1..].trim()) ?? 0 } else { a }
+            if a >= 1 && b >= a && b <= MAX_COLS && g.parts.len() < MAX_NODES / 8 { g.parts.push((row, a - 1, b)) }
+        }
+        if p.at == start { return }
+    }
+}
+
+/// Reads rows and columns up to what closes them.
+fn Parser.grid(mut p: Parser, s: [u8], move g: Grid, at: u64, block: bool) -> u32 {
+    let g = move g
+    let outer = p.tag
+    // Cells are set as inline math is.
+    let shown = p.display
+    if g.look is .Matrix | .Small | .Cases { p.display = false }
+    // Brackets opened outside cannot be closed from inside a cell.
+    let from = p.open.len()
+    let cells: Vec<u32> = []
+    let widths: Vec<u64> = []
+    p.grids += 1
+    loop {
+        p.tag = 0
+        p.lines(s, mut g, widths.len())
+        let width: u64 = 0
+        loop {
+            let cell = p.row(s, .Outside)
+            if width < MAX_COLS { cells.push(cell); width += 1 }
+            if p.byte(s) == '&' && g.look != .Gathered { p.at += 1 } else { break }
+        }
+        widths.push(width)
+        g.tags.push(p.tag)
+        g.gaps.push(0.0)
+        if p.new_row(s) != 0 {
+            p.at += p.new_row(s)
+            if p.byte(s) == '*' { p.at += 1 }
+            if p.byte(s) == '[' {
+                let from = p.at + 1
+                while p.at < p.end && s[p.at] != ']' { p.at += 1 }
+                g.gaps[g.gaps.len() - 1] = length(std.text.from_utf8_lossy(s[std.num.min(from, p.at)..p.at]))
+                p.at = std.num.min(p.at + 1, p.end)
+            }
+        } else if p.byte(s) == '&' && g.look == .Gathered && block {
+            // `&` in a block without columns.
+            let one = p.at
+            p.at += 1
+            p.note(one, p.at, "This block has no columns, so & does nothing. Try aligned.")
+            let more = p.row(s, .Outside)
+            // What follows stays in the same row.
+            let last = cells.len() - 1
+            cells[last] = p.join(cells[last], more)
+            while p.byte(s) == '&' { p.at += 1; let more = p.row(s, .Outside); cells[last] = p.join(cells[last], more) }
+            if p.new_row(s) != 0 { p.at += p.new_row(s) } else { break }
+        } else { break }
+    }
+    p.grids -= 1
+    p.tag = outer
+    // A `\\` after the last row does not start another.
+    if widths.len() > 1 && widths[widths.len() - 1] == 1 && p.t.nodes[cells[cells.len() - 1]].n == 0 {
+        widths.truncate(widths.len() - 1)
+        cells.truncate(cells.len() - 1)
+        g.tags.truncate(widths.len())
+        g.gaps.truncate(widths.len())
+    }
+    let cols: u64 = 1
+    for w in widths { cols = std.num.max(cols, w) }
+    // Rows of different widths make holes; a grid of nothing but holes is too big to draw.
+    if cols * widths.len() > MAX_NODES { cols = 1 }
+    let i: u64 = 0
+    for w in widths {
+        for c in 0..cols { p.open.push(if c < w { cells[i + c] } else { 0 }) }
+        i += w
+    }
+    p.display = shown
+    g.rows = widths.len()
+    g.cols = cols
+    p.t.grids.push(move g)
+    let class: Class = .Inner
+    p.close(Node { kind: .Grid, class, a: (p.t.grids.len() - 1).to_u32(), at: at.to_u32(), end: p.at.to_u32() }, from)
+}
+
+/// A length such as `1.5em`, `-3mu` or `4pt`, in em of a 10 point font.
+fn length(text: str) -> f32 {
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() && (b[i] == '-' || b[i] == '+' || b[i] == '.' || b[i] >= '0' && b[i] <= '9' || b[i] == ' ') { i += 1 }
+    let n = (std.num.parse_f64(text[..i].trim()) ?? 0.0).to_f32()
+    let unit: f32 = match text[i..].trim() {
+        "ex" => 0.43, "mu" => 0.05556, "pt" => 0.1, "px" => 0.075, "cm" => 2.845, "mm" => 0.2845, "in" => 7.227, _ => 1.0
+    }
+    if n * unit > -20.0 && n * unit < 20.0 { n * unit } else { 0.0 }
+}
+
+/// Reads a length without braces, as after `\kern`.
+fn Parser.bare_length(mut p: Parser, s: [u8]) -> f32 {
+    p.skip(s)
+    let from = p.at
+    while p.at < p.end && (s[p.at] is '-' | '+' | '.' | ' ' || s[p.at] >= '0' && s[p.at] <= '9') { p.at += 1 }
+    let unit = p.at
+    while p.at < p.end && p.at < unit + 2 && is_letter(s[p.at]) { p.at += 1 }
+    length(std.text.from_utf8_lossy(s[from..p.at]))
+}
+
+fn colour(name: str) -> Option<u32> {
+    for x in COLOURS { if x.0 == name { return .Some(x.1) } }
+    let b: [u8] = name
+    let from: u64 = if b.len() > 0 && b[0] == '#' { 1 } else { 0 }
+    let short = from == 1 && b.len() == 4
+    if !short && b.len() != from + 6 { return .None }
+    let x: u32 = 0
+    for i in from..b.len() {
+        let c = b[i]
+        let v: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        x = x << 4 | v.to_u32()
+        if short { x = x << 4 | v.to_u32() }
+    }
+    .Some(x)
+}

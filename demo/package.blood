@@ -1,0 +1,11 @@
+Package {
+    name: "demo"
+    entry: "demo.main"
+    // No C of ours. The terminal's host asks for libc, and that has to be allowed here too.
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "tex" }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}
